@@ -226,16 +226,74 @@ function M.test_off_moves_window_when_commit_file_is_missing_from_checkout()
     assert(vim.uv.fs_stat(worktree), "Review retained")
 end
 
-function M.test_commit_buffers_with_unsaved_edits_block_a_real_step()
+function M.test_commit_switch_defaults_to_staying_with_unsaved_edits()
     local dir = feature_repo()
     vim.cmd("edit! " .. vim.fn.fnameescape(vim.fs.joinpath(dir, "a.lua")))
     enter(dir)
     vim.api.nvim_buf_set_lines(0, 0, -1, false, { "edited" })
 
-    mr.step_commit(1)
+    for _, choice in ipairs({ 1, 0 }) do
+        local prompts = h.with_confirm(choice, mr.step_commit, 1)
+        h.assert_eq(#prompts, 1)
+        h.assert_eq(prompts[1][1], "Incognito: Unsaved changes in a.lua.\nSwitch commits?")
+        h.assert_eq(prompts[1][3], 1, "Stay is the default")
+        h.assert_eq(mr._commit_mode().index, 1)
+        h.assert_eq(lines(), { "edited" })
+        assert(vim.bo.modified)
+    end
+    mr.off()
+end
+
+local function modify_draft(worktree, name)
+    local path = h.write(worktree, name, "saved\n")
+    local buf = vim.fn.bufadd(path)
+    vim.fn.bufload(buf)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "edited" })
+    return path, buf
+end
+
+function M.test_commit_switch_saves_only_review_buffers()
+    local dir = feature_repo()
+    local worktree = enter(dir)
+    local first = modify_draft(worktree, "first.lua")
+    local second = modify_draft(worktree, "second.lua")
+    local source, source_buf = modify_draft(dir, "source.lua")
+
+    local prompts = h.with_confirm(2, mr.step_commit, 1)
+    h.assert_eq(#prompts, 1)
+    h.assert_eq(prompts[1][1], "Incognito: Unsaved changes in 2 Review buffers.\nSwitch commits?")
+    h.assert_eq(mr._commit_mode().index, 2)
+    h.assert_eq(vim.fn.readfile(first), { "edited" })
+    h.assert_eq(vim.fn.readfile(second), { "edited" })
+    h.assert_eq(vim.fn.readfile(source), { "saved" })
+    h.assert_eq(lines(source_buf), { "edited" })
+    assert(vim.bo[source_buf].modified)
+    mr.off()
+end
+
+function M.test_commit_switch_discards_only_unsaved_review_changes()
+    local dir = feature_repo()
+    local worktree = enter(dir)
+    local path, buf = modify_draft(worktree, "draft.lua")
+
+    h.with_confirm(3, mr.step_commit, 1)
+    h.assert_eq(mr._commit_mode().index, 2)
+    h.assert_eq(vim.fn.readfile(path), { "saved" })
+    assert(not vim.api.nvim_buf_is_valid(buf))
+    mr.off()
+end
+
+function M.test_commit_switch_stays_if_saving_fails()
+    local dir = feature_repo()
+    local worktree = enter(dir)
+    local path, buf = modify_draft(worktree, "draft.lua")
+    vim.bo[buf].readonly = true
+
+    h.with_confirm(2, mr.step_commit, 1)
     h.assert_eq(mr._commit_mode().index, 1)
-    h.assert_eq(lines(), { "edited" })
-    assert(vim.bo.modified)
+    h.assert_eq(vim.fn.readfile(path), { "saved" })
+    h.assert_eq(lines(buf), { "edited" })
+    assert(vim.bo[buf].modified)
     mr.off()
 end
 

@@ -19,6 +19,18 @@ local function sh(args, cwd)
     return res.stdout
 end
 
+function M.with_confirm(choice, fn, ...)
+    local confirm, prompts = vim.fn.confirm, {}
+    vim.fn.confirm = function(...)
+        prompts[#prompts + 1] = { ... }
+        return choice
+    end
+    local ok, err = pcall(fn, ...)
+    vim.fn.confirm = confirm
+    assert(ok, err)
+    return prompts
+end
+
 --- Fresh git repo with `files` (name -> text) committed as HEAD.
 function M.repo(files)
     local dir = vim.fn.tempname()
