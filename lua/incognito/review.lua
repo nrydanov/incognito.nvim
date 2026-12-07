@@ -971,6 +971,7 @@ function M.commits()
         source = "mr_commits",
         title = ("Review commits: target %s; L %s → R %s"):format(range.target, range.L, range.R),
         items = items,
+        win = { preview = { wo = { number = false, wrap = true, linebreak = true } } },
         on_show = function(picker)
             picker.list:view(row)
         end,
@@ -994,7 +995,15 @@ function M.commits()
         end,
         preview = function(ctx)
             if ctx.item.sha then
-                Snacks.picker.preview.cmd({ "git", "--no-pager", "show", "--stat", ctx.item.sha }, ctx, { ft = "git" })
+                Snacks.picker.preview.cmd({
+                    "git",
+                    "--no-pager",
+                    "show",
+                    "--no-patch",
+                    "--no-show-signature",
+                    "--format=%s%n%+b%n%h · %an · %as",
+                    ctx.item.sha,
+                }, ctx, { ft = "text" })
             end
         end,
         confirm = function(picker, item)
