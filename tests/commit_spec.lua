@@ -101,7 +101,8 @@ function M.test_existing_commit_mark_is_preserved_and_can_be_removed()
 end
 
 function M.test_commits_picker_previews_the_message_of_the_current_commit()
-    local dir = feature_repo("two\n\nReview message body.")
+    local subject = "feat(review): show the commit message"
+    local dir = feature_repo(subject .. "\n\nReview message body.")
     vim.cmd("edit! " .. vim.fn.fnameescape(vim.fs.joinpath(dir, "a.lua")))
     enter(dir)
     mr.step_commit(1)
@@ -110,15 +111,44 @@ function M.test_commits_picker_previews_the_message_of_the_current_commit()
     local ok, err = pcall(function()
         assert(picker, "commits picker is open")
         local footer = git({ "show", "-s", "--format=%h · %an · %as", "HEAD" }, dir)
+        local ns = vim.api.nvim_get_namespaces().incognito_commit_preview
+        local footer_mark
         assert(
             vim.wait(2000, function()
                 local buf = picker.preview.win.buf
-                return buf and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_line_count(buf) >= 5
+                if buf and vim.api.nvim_buf_is_valid(buf) then
+                    footer_mark = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })[1]
+                end
+                return footer_mark ~= nil
             end, 20),
-            "picker should render the commit message"
+            "picker should render the commit footer"
         )
         h.assert_eq(picker:current().index, 2)
-        h.assert_eq(lines(picker.preview.win.buf), { "two", "", "Review message body.", "", footer })
+        local buf = picker.preview.win.buf
+        local text = lines(buf)
+        local summary = git({ "show", "--format=", "--stat", "HEAD" }, dir):match("\n ([^\n]+)$")
+        h.assert_eq(
+            vim.list_slice(text, 1, 8),
+            { subject, "", "Review message body.", "", footer, "", "Changed files", summary }
+        )
+        h.assert_eq(#text, 9)
+        assert(text[9]:match("^%s+a%.lua%s+|%s+2 %+%-$"), text[9])
+        local graph = {}
+        for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, { 8, 0 }, { 8, -1 }, { details = true })) do
+            graph[#graph + 1] = { mark[4].hl_group, text[9]:sub(mark[3] + 1, mark[4].end_col) }
+        end
+        h.assert_eq(graph, { { "Added", "+" }, { "Removed", "-" } })
+        h.assert_eq({ footer_mark[2], footer_mark[4].hl_group }, { 4, "Comment" })
+        if #vim.api.nvim_get_runtime_file("parser/gitcommit.*", false) > 0 then
+            assert(
+                vim.iter(vim.inspect_pos(buf, 0, 0).treesitter):any(function(hl)
+                    return hl.lang == "gitcommit" and hl.capture == "keyword"
+                end),
+                "Tree-sitter should highlight the Conventional Commits type"
+            )
+        else
+            h.assert_eq(vim.bo[buf].syntax, "gitcommit", "use syntax highlighting without a parser")
+        end
         assert(vim.wo[picker.preview.win.win].wrap, "commit messages should wrap")
     end)
     if picker then
