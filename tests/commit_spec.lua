@@ -18,7 +18,7 @@ end
 
 -- main: a.lua = v0; feature: two commits on top. Resolved so the root
 -- matches buffer names (/var -> /private/var on macOS).
-local function feature_repo()
+local function feature_repo(second_message)
     vim.cmd("silent! %bwipeout!")
     mr.off()
     mr.config.commit_mode.link = {}
@@ -26,7 +26,7 @@ local function feature_repo()
     git({ "branch", "-M", "main" }, dir)
     git({ "checkout", "-qb", "feature" }, dir)
     commit(dir, "a.lua", "v1\n", "one")
-    commit(dir, "a.lua", "v2\n", "two")
+    commit(dir, "a.lua", "v2\n", second_message or "two")
     return dir
 end
 
@@ -100,8 +100,8 @@ function M.test_existing_commit_mark_is_preserved_and_can_be_removed()
     mr.off()
 end
 
-function M.test_commits_picker_opens_on_the_current_commit()
-    local dir = feature_repo()
+function M.test_commits_picker_previews_the_message_of_the_current_commit()
+    local dir = feature_repo("two\n\nReview message body.")
     vim.cmd("edit! " .. vim.fn.fnameescape(vim.fs.joinpath(dir, "a.lua")))
     enter(dir)
     mr.step_commit(1)
@@ -109,12 +109,17 @@ function M.test_commits_picker_opens_on_the_current_commit()
     local picker = Snacks.picker.get({ source = "mr_commits" })[1]
     local ok, err = pcall(function()
         assert(picker, "commits picker is open")
+        local footer = git({ "show", "-s", "--format=%h · %an · %as", "HEAD" }, dir)
         assert(
             vim.wait(2000, function()
-                return picker:current() and picker:current().index == 2
+                local buf = picker.preview.win.buf
+                return buf and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_line_count(buf) >= 5
             end, 20),
-            "picker should select the second commit"
+            "picker should render the commit message"
         )
+        h.assert_eq(picker:current().index, 2)
+        h.assert_eq(lines(picker.preview.win.buf), { "two", "", "Review message body.", "", footer })
+        assert(vim.wo[picker.preview.win.win].wrap, "commit messages should wrap")
     end)
     if picker then
         picker:close()
