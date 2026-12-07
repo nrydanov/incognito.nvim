@@ -188,7 +188,8 @@ local function range_for(root)
     if not L then
         return nil
     end
-    return { target = target, L = L, R = R, owner = git({ "symbolic-ref", "-q", "HEAD" }, root) }
+    local owner = git({ "symbolic-ref", "-q", "HEAD" }, root)
+    return { target = target, L = L, R = R, owner = owner, follow = owner ~= nil }
 end
 
 local function save_range(root, range)
@@ -847,6 +848,38 @@ function M.toggle_tip()
     vim.notify("Incognito: " .. where .. (changed and ", this line was changed after the commit" or ""))
 end
 
+local function moved_branch_range(root, range)
+    if range.follow == false or not range.owner then
+        return nil
+    end
+    local R = resolve_commit(root, range.owner)
+    local L = R and merge_base(range.target, root, R)
+    if L and (L ~= range.L or R ~= range.R) then
+        return vim.tbl_extend("force", range, { L = L, R = R, follow = true })
+    end
+end
+
+local function update_picker_range(root, range)
+    local commits = mr_commits(root, range)
+    if not commits then
+        return nil
+    end
+    -- Keep N and its edits until the user actually chooses another commit.
+    if commit_mode then
+        local index
+        for i, commit in ipairs(commits) do
+            if commit.sha == commit_mode.selected then
+                index = i
+                break
+            end
+        end
+        commit_mode.range, commit_mode.commits = range, commits
+        commit_mode.index, commit_mode.outside = index, index == nil
+    end
+    save_range(root, range)
+    return commits
+end
+
 --- Picker over the MR commits; confirming one enters commit mode on it
 --- (or jumps there if commit mode is already on).
 function M.commits()
@@ -854,30 +887,45 @@ function M.commits()
         return
     end
     local root = source_root()
-    local commits = commit_mode and commit_mode.commits or mr_commits(root)
-    if not commits then
+    local range = range_for(root)
+    if not range then
         return
     end
-    if #commits == 0 then
-        return vim.notify("Incognito: no commits on top of " .. resolve_target(root), vim.log.levels.WARN)
+    local commits = commit_mode and commit_mode.commits
+    local moved = moved_branch_range(root, range)
+    if moved and range.follow then
+        local updated = update_picker_range(root, moved)
+        if updated then
+            range, commits = moved, updated
+        end
+        moved = nil
+    end
+    commits = commits or mr_commits(root, range)
+    if not commits and not moved then
+        return
+    end
+    commits = commits or {}
+    if #commits == 0 and not moved then
+        return vim.notify("Incognito: no commits on top of " .. range.target, vim.log.levels.WARN)
     end
 
     local state = load_state(root)
-    local target = resolve_target(root)
     local items = {}
+    if moved then
+        items[1] = { text = "Branch moved: follow " .. range.owner, follow = true }
+    end
     for i, c in ipairs(commits) do
-        items[i] = {
+        items[#items + 1] = {
             text = c.short .. " " .. c.subject,
             index = i,
             sha = c.sha,
             cwd = root,
-            reviewed = commit_reviewed(root, c.sha, marks_for(state, target, c.sha)),
+            reviewed = commit_reviewed(root, c.sha, marks_for(state, range.target, c.sha)),
         }
     end
     local current_index = commit_mode and commit_mode.index
-    if not current_index then
-        local range = range_for(root)
-        local saved = range and workspace.peek(root, range.owner)
+    if not current_index and not moved then
+        local saved = workspace.peek(root, range.owner)
         if saved then
             for i, c in ipairs(commits) do
                 if c.sha == saved.N then
@@ -886,19 +934,18 @@ function M.commits()
             end
         end
     end
-    current_index = current_index or #commits
+    local row = moved and 1 or current_index or #commits
     Snacks.picker.pick({
         source = "mr_commits",
-        title = ("Review commits: target %s; L %s → R %s"):format(
-            resolve_target(root),
-            (range_for(root) or {}).L or "?",
-            (range_for(root) or {}).R or "?"
-        ),
+        title = ("Review commits: target %s; L %s → R %s"):format(range.target, range.L, range.R),
         items = items,
         on_show = function(picker)
-            picker.list:view(current_index)
+            picker.list:view(row)
         end,
         format = function(item)
+            if item.follow then
+                return { { item.text, "SnacksPickerComment" } }
+            end
             local c = commits[item.index]
             local current = commit_mode and commit_mode.index == item.index
             return {
@@ -914,17 +961,23 @@ function M.commits()
             }
         end,
         preview = function(ctx)
-            Snacks.picker.preview.cmd({ "git", "--no-pager", "show", "--stat", ctx.item.sha }, ctx, { ft = "git" })
+            if ctx.item.sha then
+                Snacks.picker.preview.cmd({ "git", "--no-pager", "show", "--stat", ctx.item.sha }, ctx, { ft = "git" })
+            end
         end,
         confirm = function(picker, item)
             picker:close()
             if not item then
                 return
             end
-            if commit_mode then
+            if item.follow then
+                if update_picker_range(root, moved) then
+                    M.commits()
+                end
+            elseif commit_mode then
                 show_commit(item.index)
             else
-                enter_commit_mode(root, commits, item.index)
+                enter_commit_mode(root, commits, item.index, range)
             end
         end,
     })
@@ -1007,10 +1060,8 @@ function M.change_head(rev, owner)
         return false
     end
     local branch = git({ "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", rev }, root)
-    if branch and branch:match("^refs/heads/") then
-        owner = branch
-    end
-    if branch and branch:match("^refs/remotes/") then
+    local follow = branch ~= nil and (vim.startswith(branch, "refs/heads/") or vim.startswith(branch, "refs/remotes/"))
+    if follow then
         owner = branch
     end
     owner = owner or git({ "symbolic-ref", "-q", "HEAD" }, root)
@@ -1030,10 +1081,14 @@ function M.change_head(rev, owner)
     if not L then
         return false
     end
-    local range = { target = target, L = L, R = R, owner = owner }
+    local range = { target = target, L = L, R = R, owner = owner, follow = follow }
     local mode = commit_mode
     if mode and mode.range.owner == owner then
-        if mode.range.R == R then
+        if mode.range.R == R and mode.range.L == L and mode.range.target == target then
+            if mode.range.follow ~= follow then
+                mode.range = range
+                save_range(root, range)
+            end
             return true
         end
         local commits = mr_commits(root, range)
