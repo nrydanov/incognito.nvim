@@ -71,12 +71,14 @@ Lua functions with the same actions: `require("incognito").on()`,
 MENTAL MODEL AND DIFF
 
 Source is the ordinary checkout controlling the review. target is the left
-revision; L=merge-base(target,R). R is a pinned full SHA, independent of N, the
-inspected commit. Review is the detached worktree physically on N. Choose R
-with change_head; choose N with commits/next/prev. External branch movement
-never silently moves R. The list is git log --reverse L..R, not an inclusive
-interval or first-parent walk. Empty ranges remain empty. Changing only base
-retains N/edits; N outside the new range is reported, not reset automatically.
+revision; L=merge-base(target,R). R is the current end of the range, independent
+of N, the inspected commit. Review is the detached worktree physically on N.
+Choose R with change_head; choose N with commits/next/prev. Opening the commits
+picker refreshes L and R for a branch review. A SHA, tag or revision expression
+such as HEAD~1 pins R. Older saved reviews offer a Follow action in the picker
+when their branch has moved. The list is git log --reverse L..R, not an
+inclusive interval or first-parent walk. Empty ranges remain empty. Refreshing
+the range or changing its base does not switch N or modify Review edits.
 
 Commit files/preview compare first-parent(N) -> N+disk edits, including new
 non-ignored files without staging; root commits use an empty tree. Structural

@@ -117,6 +117,81 @@ function M.test_commit_picker_carries_staged_unstaged_and_untracked_edits()
     mr.off()
 end
 
+function M.test_picker_follows_rewritten_branch_without_moving_review()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    local selected = mode.selected
+    local buf = vim.api.nvim_get_current_buf()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved experiment" })
+    h.write(mode.worktree, ".gitignore", "staged experiment\n")
+    git({ "add", ".gitignore" }, mode.worktree)
+    git({ "checkout", "main" }, dir)
+    h.commit(dir, { ["base.lua"] = "new base\n" })
+    local base = git({ "rev-parse", "HEAD" }, dir)
+    git({ "checkout", "feature" }, dir)
+    git({ "reset", "--hard", "main" }, dir)
+    h.commit(dir, { ["a.lua"] = "rewritten\n" })
+    local tip = git({ "rev-parse", "HEAD" }, dir)
+
+    mr.commits()
+    local picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
+    h.assert_eq(#picker.opts.items, 1)
+    h.assert_eq(picker.opts.items[1].sha, tip)
+    h.assert_eq(mode.range.L, base)
+    h.assert_eq(mode.range.R, tip)
+    h.assert_eq(mode.selected, selected)
+    assert(mode.outside and not mode.index)
+    h.assert_eq(git({ "rev-parse", "HEAD" }, mode.worktree), selected)
+    h.assert_eq(git({ "show", ":.gitignore" }, mode.worktree), "staged experiment")
+    h.assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "unsaved experiment" })
+    assert(vim.bo[buf].modified)
+    picker:close()
+    mr.off()
+end
+
+function M.test_picker_keeps_explicit_sha_pinned_at_the_old_branch_tip()
+    local dir = fixture()
+    local tip = git({ "rev-parse", "HEAD" }, dir)
+    assert(mr.change_head("feature"))
+    assert(mr.change_head(tip))
+    h.commit(dir, { ["a.lua"] = "new tip\n" })
+
+    mr.commits()
+    local picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
+    h.assert_eq(#picker.opts.items, 2)
+    h.assert_eq(picker.opts.items[2].sha, tip)
+    h.assert_eq(mr._commit_mode().range.follow, false)
+    picker:close()
+    mr.off()
+end
+
+function M.test_picker_offers_to_follow_a_moved_branch_in_legacy_reviews()
+    local dir = fixture()
+    local range = mr._range_for(dir)
+    range.follow = nil
+    assert(mr._enter_commit_mode(dir, mr._mr_commits(dir), 1, range))
+    local mode = mr._commit_mode()
+    local selected = mode.selected
+    h.commit(dir, { ["a.lua"] = "new tip\n" })
+    local tip = git({ "rev-parse", "HEAD" }, dir)
+
+    mr.commits()
+    local picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
+    local follow = picker.opts.items[1]
+    assert(follow.follow and not follow.sha)
+    h.assert_eq(mode.range.R, range.R)
+    picker.opts.confirm(picker, follow)
+
+    picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
+    h.assert_eq(#picker.opts.items, 3)
+    h.assert_eq(picker.opts.items[3].sha, tip)
+    h.assert_eq(mode.selected, selected)
+    h.assert_eq(mode.index, 1)
+    h.assert_eq(mr.load_state(dir)[".ranges"][dir].follow, true)
+    picker:close()
+    mr.off()
+end
+
 function M.test_conflict_keeps_original_stash_and_opens_selected_commit()
     local dir = fixture()
     local mode = enter_first(dir)
