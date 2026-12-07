@@ -1361,6 +1361,7 @@ function M.files(target)
 
     local picker = Snacks.picker.pick({
         source = "mr_files",
+        cwd = root,
         confirm = guarded_jump,
         title = (
             commit_mode and ("Commit + edits vs parent " .. base)
