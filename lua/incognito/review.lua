@@ -880,6 +880,90 @@ local function update_picker_range(root, range)
     return commits
 end
 
+local commit_preview_ns = vim.api.nvim_create_namespace("incognito_commit_preview")
+
+local function render_commit_preview(ctx, buf, message, footer, stats)
+    local lines = vim.split(message, "\n", { plain = true, trimempty = true })
+    vim.list_extend(lines, { "", footer })
+    local footer_row = #lines - 1
+    local files = vim.split(stats, "\n", { plain = true, trimempty = true })
+    local summary = table.remove(files)
+    local heading = "Changed files"
+    if summary then
+        vim.list_extend(lines, { "", heading, vim.trim(summary) })
+        vim.list_extend(lines, files)
+    end
+    ctx.preview:set_lines(lines)
+    ctx.preview:highlight({ ft = "gitcommit" })
+
+    local function highlight(row, col, length, group)
+        if length > 0 then
+            vim.api.nvim_buf_set_extmark(buf, commit_preview_ns, row, col, {
+                end_col = col + length,
+                hl_group = group,
+            })
+        end
+    end
+    highlight(footer_row, 0, #footer, "Comment")
+    if summary then
+        highlight(footer_row + 2, 0, #heading, "Title")
+    end
+    for i, line in ipairs(files) do
+        local col, added, removed = line:match(" ()(%+*)(%-*)$")
+        if col then
+            local row = footer_row + 3 + i
+            highlight(row, col - 1, #added, "Added")
+            highlight(row, col - 1 + #added, #removed, "Removed")
+        end
+    end
+end
+
+local function preview_commit(ctx)
+    if not ctx.item.sha then
+        return
+    end
+    local buf = ctx.preview:scratch()
+    local width = vim.api.nvim_win_get_width(ctx.win)
+    local proc = vim.system(
+        {
+            "git",
+            "--no-pager",
+            "show",
+            "--no-color",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-ext-diff",
+            "--diff-merges=first-parent",
+            "--format=%s%n%+b%x00%h · %an · %as%x00",
+            ("--stat=%d"):format(width),
+            ctx.item.sha,
+            "--",
+        },
+        { cwd = ctx.item.cwd, text = true },
+        vim.schedule_wrap(function(res)
+            if ctx.preview.win.buf ~= buf or not vim.api.nvim_buf_is_loaded(buf) then
+                return
+            end
+            local message, footer, stats = (res.stdout or ""):match("^(.-)%z(.-)%z(.*)$")
+            if res.code ~= 0 or not stats then
+                local err = vim.trim(res.stderr or "")
+                ctx.preview:set_lines(vim.split(err ~= "" and err or "Could not load commit preview", "\n"))
+                return
+            end
+            render_commit_preview(ctx, buf, message, footer, stats)
+        end)
+    )
+    vim.api.nvim_create_autocmd("BufWipeout", {
+        buffer = buf,
+        once = true,
+        callback = function()
+            if not proc:is_closing() then
+                proc:kill("sigterm")
+            end
+        end,
+    })
+end
+
 --- Picker over the MR commits; confirming one enters commit mode on it
 --- (or jumps there if commit mode is already on).
 function M.commits()
@@ -961,19 +1045,7 @@ function M.commits()
                 { c.subject, "SnacksPickerGitMsg" },
             }
         end,
-        preview = function(ctx)
-            if ctx.item.sha then
-                Snacks.picker.preview.cmd({
-                    "git",
-                    "--no-pager",
-                    "show",
-                    "--no-patch",
-                    "--no-show-signature",
-                    "--format=%s%n%+b%n%h · %an · %as",
-                    ctx.item.sha,
-                }, ctx, { ft = "text" })
-            end
-        end,
+        preview = preview_commit,
         confirm = function(picker, item)
             picker:close()
             if not item then
