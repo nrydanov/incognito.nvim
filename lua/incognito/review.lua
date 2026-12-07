@@ -560,22 +560,54 @@ local function commit_info(root, sha)
     return { sha = sha, short = short or sha:sub(1, 7), subject = subject or "" }
 end
 
-local function show_commit(index, range, selected)
-    local mode = assert(commit_mode)
-    local commit = selected or mode.commits[index]
-    if not commit then
-        return false
+local function confirm_commit_switch(worktree)
+    local modified = vim.tbl_filter(function(buf)
+        return vim.bo[buf].modified
+    end, buffers_in(worktree))
+    if #modified == 0 then
+        return true
     end
-    if commit.sha ~= mode.ws.data.N then
-        for _, buf in ipairs(buffers_in(mode.worktree)) do
-            if vim.bo[buf].modified then
-                vim.notify(
-                    "Incognito: save unsaved Review edits with :w before switching: " .. vim.api.nvim_buf_get_name(buf),
-                    vim.log.levels.WARN
-                )
+
+    local scope = #modified == 1 and vim.fs.basename(vim.api.nvim_buf_get_name(modified[1]))
+        or ("%d Review buffers"):format(#modified)
+    local choice = vim.fn.confirm(
+        "Incognito: Unsaved changes in " .. scope .. ".\nSwitch commits?",
+        "&Stay\nSa&ve and switch\n&Discard and switch",
+        1
+    )
+    if choice ~= 2 then
+        return choice == 3
+    end
+
+    for _, buf in ipairs(modified) do
+        if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].modified then
+            local err = vim.api.nvim_buf_call(buf, function()
+                local ok, why = pcall(vim.cmd.write)
+                if not ok then
+                    return tostring(why)
+                end
+            end)
+            if err then
+                vim.notify("Incognito: Write failed: " .. err, vim.log.levels.ERROR)
                 return false
             end
         end
+    end
+    -- Write autocommands can leave a Review buffer modified.
+    for _, buf in ipairs(buffers_in(worktree)) do
+        if vim.bo[buf].modified then
+            vim.notify("Incognito: Review still has unsaved changes; staying on this commit.", vim.log.levels.WARN)
+            return false
+        end
+    end
+    return true
+end
+
+local function show_commit(index, range, selected)
+    local mode = assert(commit_mode)
+    local commit = selected or mode.commits[index]
+    if not commit or (commit.sha ~= mode.ws.data.N and not confirm_commit_switch(mode.worktree)) then
+        return false
     end
     local windows
     local ok, err = workspace.transition(mode.ws, commit.sha, range or mode.range, function()

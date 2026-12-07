@@ -64,7 +64,8 @@ Commit reviews live in `.git/incognito/<branch>-<hash>/` (the common Git directo
 for linked worktrees). They stay out of commits in the original checkout.
 Saved edits survive leaving review and restarting Neovim; there is no autosave.
 
-Save your review buffers with `:w` before choosing another commit in the picker.
+If review buffers have unsaved changes when you switch commits, Incognito asks
+whether to stay, save and switch, or discard the unsaved changes and switch.
 Incognito carries staged edits, unstaged edits and new files to the selected
 commit. If Git cannot apply everything, the picker opens the selected commit
 and reports the private stash ref holding the original edits. Run `git status`
