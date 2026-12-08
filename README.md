@@ -8,8 +8,8 @@
 Review Git changes in ordinary Neovim buffers, with your LSP and motions.
 [gitsigns](https://github.com/lewis6991/gitsigns.nvim) marks changed lines;
 [difftastic](https://github.com/Wilfred/difftastic) dims formatting-only changes.
-Browse files, track what you have reviewed, or step through commits in an
-editable worktree while keeping your checkout intact. No forge connection needed.
+Browse files, track what you have reviewed, or step through commits in your
+branch's own worktree. No forge connection needed.
 
 ## Install
 
@@ -51,7 +51,7 @@ Set `vim.g.mapleader` before loading the plugin. Existing mappings are preserved
 | `<leader>if` / `<leader>ic` | Changed files / commits |
 | `<leader>ir` | Clean range diff |
 | `<leader>in` / `<leader>ip` | Next / previous commit |
-| `<leader>it` | Switch between review and original checkout |
+| `<leader>it` | Return to the branch (isolated mode: toggle checkout) |
 | `<leader>iv` / `<leader>iV` | Mark reviewed / changes since review |
 | `<leader>id` / `<leader>iw` | Deleted lines / diff window (structural mode) |
 
@@ -60,21 +60,24 @@ use `opts = { keymaps = false }` for your own mappings.
 
 ## Editable reviews
 
-Commit reviews live in `.git/incognito/<branch>-<hash>/` (the common Git directory
-for linked worktrees). They stay out of commits in the original checkout.
-Saved edits survive leaving review and restarting Neovim; there is no autosave.
+Selecting a commit detaches HEAD **in the current branch worktree**. Neovim,
+Git and agents see the same files at the same path. The branch ref does not
+move. Use `:Incognito off` to reattach to the branch. Quitting Neovim leaves
+the checkout where it is; reopen the commits picker to resume the review.
 
-If review buffers have unsaved changes when you switch commits, Incognito asks
-whether to stay, save and switch, or discard the unsaved changes and switch.
-Incognito carries staged edits, unstaged edits and new files to the selected
-commit. If Git cannot apply everything, the picker opens the selected commit
-and reports the private stash ref holding the original edits. Run `git status`
-in the review directory to inspect the result. Ignored files stay in place.
-Switching to the original checkout with `<leader>it` opens the real
-file: edits there affect your original checkout.
+Before changing a dirty checkout, choose **Cancel**, **Stash and apply**, or
+**Stash and leave saved**. Unsaved file buffers are written only after choosing
+a stash action. Git saves the index, working files and non-ignored new files;
+apply uses `git stash apply --index`. The named backup remains in `git stash
+list`, even on conflicts. Resolve conflicts before the next switch.
 
-The editor's working directory stays unchanged. Launch agents and builds in the
-review directory explicitly; find it with `git worktree list`.
+For a fixup, note the selected SHA, stage your changes, return to the branch
+with **Stash and apply**, then run `git commit --fixup=<sha>` and autosquash
+when ready. Selecting a commit never rewrites branch history automatically.
+
+Prefer to keep the branch checkout untouched? Set
+`commit_mode = { isolated = true }` to use the previous separate-worktree
+workflow, including existing review directories. They are not migrated or deleted.
 
 ## Reference
 

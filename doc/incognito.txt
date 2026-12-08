@@ -45,11 +45,12 @@ Requirements: Neovim >= 0.11, gitsigns.nvim, snacks.nvim (pickers), `difft`
               ~ changed since marked).
   commits     Picker of MR commits (✓ when all changed files are reviewed).
               Selecting one enters commit mode,
-              which checks that commit out in a separate worktree and
-              opens the files from there. Your checkout is not touched.
+              which detaches HEAD at the commit in this checkout by default.
+              See |incognito-worktrees| for the isolated alternative.
   next        Next commit in commit mode.
   prev        Previous commit in commit mode.
-  tip         In commit mode, switch the window between the file at the
+  tip         In place: return to the owner branch (like off).
+              In isolated mode, switch the window between the file at the
               commit and the same file in the working tree, on the same
               line of code. The working tree file is diffed against the
               commit, so its signs show what changed after it. Renames
@@ -85,7 +86,7 @@ non-ignored files without staging; root commits use an empty tree. Structural
 signs use current buffer text, including unsaved edits; Git previews use disk.
 Range is a separate clean L -> R view, not an accumulation of experiments.
 Outside commit mode the old view is Source+edits, not a clean R snapshot.
-Tip opens the real possibly-dirty Source file: edits there change Source.
+In isolated mode, Tip opens the real possibly-dirty Source file: edits there change Source.
 Reviewed means content was read, not accepted/committed/snapshotted. Since uses
 its recorded Git commit, not a backup of arbitrary local edits.
 
@@ -102,7 +103,7 @@ Reopening the same R resumes its previous N and disk/index without reset.
         targets = { "main", "master" },
         keymaps = { prefix = "<leader>i" }, -- false disables defaults
         commit_mode = {
-            -- Default: <git-common-dir>/incognito/<branch>-<hash>
+            isolated = false, -- true enables a separate review checkout
             -- worktree_dir = "/absolute/canonical/path/to/reviews",
             link = {},
             lockfiles = { "package-lock.json", "npm-shrinkwrap.json",
@@ -133,7 +134,7 @@ Existing mappings on these keys are preserved. Change the prefix with
 Repeated setup() removes only mappings still owned by Incognito, keeping user
 replacements. Commands and Lua functions remain available for custom mappings.
 
-`commit_mode.link` names ignored directories of your checkout, at any
+In isolated mode, `commit_mode.link` names ignored directories of your checkout, at any
 depth, that are symlinked into the commit mode worktree. When a commit's
 `commit_mode.lockfiles` differ from your checkout, a warning says that the
 linked dependencies may not fit it. Default link={} avoids shared dependency
@@ -142,7 +143,16 @@ The plugin refuses opening/writing through Review links.
 
 WORKTREE LOCATION                                           *incognito-worktrees*
 
-New Reviews live in <git-common-dir>/incognito/<branch>-<hash>, normally
+By default, Incognito detaches HEAD in the local branch's existing worktree.
+No second checkout is created. Open another branch in its own checkout.
+Off switches back to the remembered branch. Quitting leaves HEAD in place;
+reopen the commit picker to resume. Dirty switches offer Cancel, Stash and
+apply, or Stash and leave saved. The stash includes staged, unstaged and
+non-ignored untracked files. Apply uses --index; backups stay in git stash
+list even after success. Resolve conflicts before switching again. Stop other
+writers during a switch. Review never amends commits or moves the branch ref.
+
+With commit_mode.isolated=true, Reviews live in <git-common-dir>/incognito/<branch>-<hash>, normally
 .git/incognito/feature-name-a1b2c3d4e5f6/. Branch names are sanitized and
 shortened; the hash distinguishes owners with similar names. Git's own
 .git/worktrees/ remains reserved for administrative files. Review files under
@@ -190,6 +200,8 @@ Line signs reuse GitSignsAdd, GitSignsChange and GitSignsDelete.
 5. LIMITATIONS                                               *incognito-limitations*
 
 - difftastic JSON output is unstable and needs `DFT_UNSTABLE=yes`.
+
+The following apply to isolated worktrees (commit_mode.isolated=true):
 - Review is persistent, not scratch. Off/exit never remove/reset its disk.
   There is no autosave. :wqa writes; :qa protects modified buffers; :qa! and
   crash can lose unsaved memory. Off leaves modified Review buffers accessible.
