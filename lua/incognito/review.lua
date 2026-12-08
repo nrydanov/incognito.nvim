@@ -4,6 +4,7 @@ local M = {}
 ---@type table?
 local commit_mode = nil
 local workspace = require("incognito.workspace")
+local inplace = require("incognito.inplace")
 local ranges = {}
 local sources = {}
 
@@ -174,11 +175,9 @@ local function update_state(root, key, value)
 end
 
 local function range_for(root)
-    if ranges[root] then
-        return ranges[root]
-    end
-    local saved = (load_state(root)[".ranges"] or {})[root]
-    if saved then
+    local saved = ranges[root] or (load_state(root)[".ranges"] or {})[root]
+    local attached = not M.config.commit_mode.isolated and git({ "symbolic-ref", "-q", "HEAD" }, root)
+    if saved and (not attached or attached == saved.owner) then
         ranges[root] = saved
         return saved
     end
@@ -603,16 +602,86 @@ local function confirm_commit_switch(worktree)
     return true
 end
 
+-- Only ordinary file buffers of this checkout participate. A nested worktree,
+-- terminal or plugin scratch buffer must survive a checkout untouched.
+local function checkout_buffers(root)
+    return vim.tbl_filter(function(b)
+        local name = vim.api.nvim_buf_get_name(b)
+        local rel = vim.fs.relpath(root, name)
+        return vim.bo[b].buftype == ""
+            and rel
+            and not vim.startswith(rel, ".git/")
+            and vim.fs.root(vim.fs.dirname(name), ".git") == root
+    end, buffers_in(root))
+end
+
+local function switch_in_place(mode, sha, attach)
+    return inplace.switch(mode.ws, sha, attach, function(dirty)
+        local modified = vim.tbl_filter(function(b)
+            return vim.bo[b].modified
+        end, checkout_buffers(mode.root))
+        if not dirty and #modified == 0 then
+            return "clean"
+        end
+        local choice = vim.fn.confirm(
+            "Incognito: switch checkout? Local edits (including new files) will be stashed."
+                .. (#modified > 0 and " Unsaved buffers will be written first." or ""),
+            "&Cancel\nStash and &apply\nStash and &leave saved",
+            1
+        )
+        if choice ~= 2 and choice ~= 3 then
+            return
+        end
+        for _, b in ipairs(modified) do
+            local ok, err = pcall(vim.api.nvim_buf_call, b, function()
+                vim.cmd.write()
+            end)
+            if not ok then
+                vim.notify(tostring(err), vim.log.levels.ERROR)
+                return
+            end
+        end
+        for _, b in ipairs(checkout_buffers(mode.root)) do
+            if vim.bo[b].modified then
+                return
+            end
+        end
+        return choice == 2 and "apply" or "keep"
+    end, function()
+        -- Do not wipe terminals, hidden windows or buffer-local mappings. Reload
+        -- even when the two revisions have the same mtime and file size.
+        for _, b in ipairs(checkout_buffers(mode.root)) do
+            if vim.api.nvim_buf_is_loaded(b) and not vim.bo[b].modified then
+                local name = vim.api.nvim_buf_get_name(b)
+                if vim.uv.fs_stat(name) and workspace.safe_file(mode.root, name) then
+                    vim.api.nvim_buf_call(b, function()
+                        vim.cmd("silent keepalt edit!")
+                    end)
+                else
+                    vim.api.nvim_buf_delete(b, { force = false })
+                end
+            end
+        end
+    end)
+end
+
 local function show_commit(index, range, selected)
     local mode = assert(commit_mode)
     local commit = selected or mode.commits[index]
-    if not commit or (commit.sha ~= mode.ws.data.N and not confirm_commit_switch(mode.worktree)) then
+    if
+        not commit or (not mode.in_place and commit.sha ~= mode.ws.data.N and not confirm_commit_switch(mode.worktree))
+    then
         return false
     end
     local windows
-    local ok, err = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
-        windows = discard_buffers(mode.worktree)
-    end)
+    local ok, err
+    if mode.in_place then
+        ok, err = switch_in_place(mode, commit.sha, false)
+    else
+        ok, err = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
+            windows = discard_buffers(mode.worktree)
+        end)
+    end
     if not ok then
         restore_windows(mode.worktree, windows)
         vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
@@ -633,7 +702,9 @@ local function show_commit(index, range, selected)
             end
         end
     end)
-    move_windows(mode.root, mode.worktree, mode.tip)
+    if not mode.in_place then
+        move_windows(mode.root, mode.worktree, mode.tip)
+    end
     vim.notify(
         ("Incognito: %s/%d %s %s; Review %s; ignored artifacts retained"):format(
             index or "outside range",
@@ -665,7 +736,9 @@ local function enter_commit_mode(root, commits, index, range)
         vim.notify("Incognito: detached Source needs an explicit owner branch in head picker", vim.log.levels.ERROR)
         return false
     end
-    local ws, err = workspace.open(root, range.owner, range, M.config.commit_mode)
+    local in_place = not M.config.commit_mode.isolated
+    local backend = in_place and inplace or workspace
+    local ws, err = backend.open(root, range.owner, range, M.config.commit_mode)
     if not ws then
         vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
         return false
@@ -692,9 +765,12 @@ local function enter_commit_mode(root, commits, index, range)
             selected = commit_info(root, range.R)
         end
     end
-    sources[ws.data.path] = root
+    if not in_place then
+        sources[ws.data.path] = root
+    end
     commit_mode = {
         root = root,
+        in_place = in_place,
         worktree = ws.data.path,
         ws = ws,
         range = range,
@@ -703,16 +779,19 @@ local function enter_commit_mode(root, commits, index, range)
         tip = {},
     }
     if not show_commit(index, range, selected) then
+        if in_place then
+            workspace.release(ws)
+        end
         commit_mode = nil
         return false
     end
-    ws.data.target, ws.data.L = range.target, range.L
+    ws.data.target, ws.data.L, ws.data.R = range.target, range.L, range.R
     local persisted, persist_err = workspace.save(ws)
     if not persisted then
         vim.notify("Incognito: " .. persist_err, vim.log.levels.ERROR)
     end
-    commit_mode.linked = link_ignored(root, ws.data.path)
-    if #(M.config.commit_mode.link or {}) > 0 then
+    commit_mode.linked = not in_place and link_ignored(root, ws.data.path) or {}
+    if not in_place and #(M.config.commit_mode.link or {}) > 0 then
         vim.notify(
             "Incognito: opt-in dependency links are NOT isolated; external writes can modify Source",
             vim.log.levels.WARN
@@ -746,8 +825,23 @@ end
 
 local function leave_commit_mode()
     local mode = assert(commit_mode)
+    if mode.in_place then
+        local tip = resolve_commit(mode.root, mode.range.owner)
+        local ok, err = switch_in_place(mode, tip, true)
+        if err then
+            vim.notify("Incognito: " .. err, vim.log.levels.WARN)
+        end
+        if not ok then
+            return false
+        end
+        vim.uv.fs_unlink(mode.ws.manifest)
+        workspace.release(mode.ws)
+    end
     commit_mode = nil
     vim.api.nvim_clear_autocmds({ group = "incognito" })
+    if mode.in_place then
+        return true
+    end
     -- Keep modified buffers accessible and avoid nohidden errors; no autosave.
     local keep = {}
     for _, b in ipairs(buffers_in(mode.worktree)) do
@@ -821,6 +915,9 @@ function M.toggle_tip()
     local mode = commit_mode
     if not mode then
         return vim.notify("Incognito: commit mode is off, enter it from the MR commits picker", vim.log.levels.WARN)
+    end
+    if mode.in_place then
+        return M.off()
     end
     local bufnr = vim.api.nvim_get_current_buf()
     local name = vim.api.nvim_buf_get_name(bufnr)
@@ -1041,7 +1138,8 @@ function M.commits()
     end
     local current_index = commit_mode and commit_mode.index
     if not current_index and not moved then
-        local saved = workspace.peek(root, range.owner)
+        local backend = M.config.commit_mode.isolated and workspace or inplace
+        local saved = backend.peek(root, range.owner)
         if saved then
             for i, c in ipairs(commits) do
                 if c.sha == saved.N then
@@ -1177,7 +1275,7 @@ function M.change_head(rev, owner)
     if follow then
         owner = branch
     end
-    owner = owner or git({ "symbolic-ref", "-q", "HEAD" }, root)
+    owner = owner or git({ "symbolic-ref", "-q", "HEAD" }, root) or (commit_mode and commit_mode.range.owner)
     if not owner then
         vim.notify("Incognito: select an owner branch for detached Source", vim.log.levels.ERROR)
         return false
@@ -1334,8 +1432,8 @@ function M.set_base()
 end
 
 function M.off()
-    if commit_mode then
-        leave_commit_mode()
+    if commit_mode and leave_commit_mode() == false then
+        return
     end
     require("incognito.structdiff").disable()
     local gs = require("gitsigns")

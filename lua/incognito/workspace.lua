@@ -645,6 +645,13 @@ function M.peek(source, owner)
     return read(vim.fs.joinpath(common, "incognito-reviews", id .. ".json"))
 end
 
+M.acquire = acquire
+M.release = release
+M.read = read
+function M.hold(ws)
+    held[ws.manifest] = ws
+end
+
 M.git = git
 M._ignored_collision = ignored_collision
 return M

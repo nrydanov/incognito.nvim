@@ -11,6 +11,7 @@ end
 local function fixture()
     mr.off()
     vim.cmd("silent! %bwipeout!")
+    mr.config.commit_mode.isolated = true
     mr.config.commit_mode.link = {}
     mr.config.commit_mode.worktree_dir = nil
     local dir = vim.uv.fs_realpath(h.repo({ ["a.lua"] = "v0\n", [".gitignore"] = "cache/\n" }))
@@ -29,7 +30,7 @@ local function data(root, name)
     return table.concat(vim.fn.readfile(root .. "/" .. name), "\n")
 end
 
-function M.test_default_worktree_is_private_and_cannot_be_staged_in_source()
+function M.test_isolated_worktree_is_private_and_cannot_be_staged_in_source()
     local dir = fixture()
     local mode = enter_first(dir)
     local common = git({ "rev-parse", "--path-format=absolute", "--git-common-dir" }, dir)
@@ -550,6 +551,7 @@ vim.opt.rtp:prepend(root)
 package.path = root .. "/?.lua;" .. package.path
 vim.cmd("edit " .. vim.fn.fnameescape(%q .. "/a.lua"))
 local mr = require("incognito.review")
+mr.config.commit_mode.isolated = true
 %s
 ]]):format(root, dir, body),
             "\n"
@@ -855,6 +857,7 @@ end
 function M.test_ignored_whitespace_paths_are_preserved_byte_for_byte()
     mr.off()
     vim.cmd("silent! %bwipeout!")
+    mr.config.commit_mode.isolated = true
     mr.config.commit_mode.link = {}
     local dir = vim.uv.fs_realpath(h.repo({ ["a.lua"] = "v0\n", [".gitignore"] = " b/\n" }))
     git({ "branch", "-M", "main" }, dir)

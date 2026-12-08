@@ -21,6 +21,7 @@ end
 local function feature_repo(second_message)
     vim.cmd("silent! %bwipeout!")
     mr.off()
+    mr.config.commit_mode.isolated = true
     mr.config.commit_mode.link = {}
     local dir = vim.fn.resolve(h.repo({ ["a.lua"] = "v0\n" }))
     git({ "branch", "-M", "main" }, dir)
@@ -409,6 +410,7 @@ end
 -- lines on top of a.lua and changes its last line, renames b.lua to c.lua
 -- and deletes d.lua.
 local function tip_repo()
+    mr.config.commit_mode.isolated = true
     local dir = vim.fn.resolve(h.repo({ ["a.lua"] = "v0\n" }))
     vim.cmd("silent! %bwipeout!")
     mr.off()
