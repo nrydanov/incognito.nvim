@@ -610,12 +610,20 @@ local function show_commit(index, range, selected)
         return false
     end
     local windows
-    local ok, err = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
+    local ok, err, applied = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
         windows = discard_buffers(mode.worktree)
+    end, function()
+        return vim.fn.confirm(
+            "Incognito: Local changes may not apply cleanly.\nSwitch commits anyway?",
+            "&Stay\nS&witch anyway",
+            1
+        ) == 2
     end)
     if not ok then
         restore_windows(mode.worktree, windows)
-        vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
+        if err then
+            vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
+        end
         return false
     end
     mode.index, mode.selected, mode.current = index, commit.sha, commit
@@ -645,6 +653,8 @@ local function show_commit(index, range, selected)
     )
     if err then
         vim.notify("Incognito: " .. err, vim.log.levels.WARN)
+    elseif applied then
+        vim.notify("Incognito: Applied local changes.")
     end
     local drift = #mode.linked > 0 and lockfile_drift(mode.root, commit.sha) or {}
     if #drift > 0 then

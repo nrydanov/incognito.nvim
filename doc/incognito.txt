@@ -195,12 +195,14 @@ Line signs reuse GitSignsAdd, GitSignsChange and GitSignsDelete.
   crash can lose unsaved memory. Off leaves modified Review buffers accessible.
 - Switching commits within a Review carries saved edits to the selected N.
   If Review buffers are modified, choose Stay, Save and switch, or Discard
-  and switch. Discard drops only unsaved changes. Incognito captures the
-  index, working files and non-ignored untracked files, then
-  applies the stash with --index on the selected commit. Ignored files remain.
-  On an apply failure, inspect git status in Review. Resolve unmerged files
-  and stage the resolutions before switching again. The warning gives the
-  private stash ref holding the original edits. In the Review directory, use
+  and switch. Discard drops only unsaved changes. Incognito tries applying the
+  index, working files and non-ignored untracked files to the selected commit
+  in a temporary worktree. If the trial succeeds, Incognito switches and
+  reports "Applied local changes." Otherwise, choose Stay or Switch anyway.
+  Ignored files remain. If a switch leaves conflicts, inspect git status in
+  Review. Resolve unmerged files and stage the resolutions before switching
+  again. The warning gives the private stash ref holding the original edits.
+  In the Review directory, use
   git stash show --include-untracked -p <ref> to inspect it. After recovery,
   git update-ref -d <ref> releases that backup. Successful transfers clean
   up their private ref automatically. Review buffers start with fresh undo.

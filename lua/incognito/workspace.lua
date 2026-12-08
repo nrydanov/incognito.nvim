@@ -268,7 +268,7 @@ end
 -- Build a stash without pushing to refs/stash, which is shared with Source.
 -- Git's stash create captures both tracked trees. Like stash push -u, add a
 -- third parent for untracked files, using a temporary, initially empty index.
-local function save_stash(d)
+local function capture_stash(d)
     local index = vim.fn.tempname()
     local paths
     local function run(args, opts)
@@ -310,9 +310,7 @@ local function save_stash(d)
         if stash == "" then
             return nil
         end
-        local ref = "refs/worktree/incognito-stashes/" .. stash
-        run({ "update-ref", ref, stash })
-        return ref
+        return stash
     end)
     uv.fs_unlink(index)
     if not ok then
@@ -321,7 +319,50 @@ local function save_stash(d)
     return result, nil, paths
 end
 
-function M.transition(ws, sha, range, before_reset)
+local function apply_stash(path, stash, preview)
+    local function run(args)
+        args[#args + 1] = stash
+        if preview then
+            -- Linked worktrees share rr-cache. Don't record a conflict from the trial.
+            args = vim.list_extend({ "-c", "rerere.enabled=false" }, args)
+        end
+        return git(args, path)
+    end
+    local _, err = run({ "stash", "apply", "--index" })
+    if err and git({ "status", "--porcelain=v1", "--untracked-files=all", "-z" }, path) == "" then
+        -- Retry if the index patch failed before Git could start its three-way merge.
+        local _, merge_err = run({ "-c", "stash.index=false", "stash", "apply" })
+        err = merge_err or ("Staging could not be restored: " .. err)
+    end
+    return err
+end
+
+local function preview_apply(root, sha, stash)
+    local path = vim.fn.tempname()
+    local _, err = git({ "worktree", "add", "--quiet", "--detach", path, sha }, root)
+    if err then
+        return nil, "could not create Review preview: " .. err
+    end
+    local ok, apply_err = pcall(apply_stash, path, stash, true)
+    local _, remove_err = git({ "worktree", "remove", "--force", path }, root)
+    if remove_err then
+        return nil, "could not remove Review preview at " .. path .. ": " .. remove_err
+    end
+    if not ok then
+        return nil, "could not check Review edits: " .. tostring(apply_err)
+    end
+    return true, apply_err
+end
+
+local function stash_trees(root, stash, untracked)
+    local args = { "rev-parse", stash .. "^{tree}", stash .. "^2^{tree}" }
+    if untracked ~= "" then
+        args[#args + 1] = stash .. "^3^{tree}"
+    end
+    return git(args, root)
+end
+
+function M.transition(ws, sha, range, before_reset, confirm_apply)
     local ok, err = M.validate(ws)
     if not ok then
         return nil, err
@@ -389,9 +430,39 @@ function M.transition(ws, sha, range, before_reset)
             p = vim.fs.dirname(p)
         end
     end
-    local stash, stash_err, untracked = save_stash(d)
+    local snapshot, stash_err, untracked = capture_stash(d)
     if stash_err then
         return nil, "could not save Review edits: " .. stash_err
+    end
+    local stash
+    if snapshot then
+        local checked, apply_err = preview_apply(d.path, sha, snapshot)
+        if not checked then
+            return nil, apply_err
+        end
+        if apply_err and not (confirm_apply and confirm_apply()) then
+            return nil
+        end
+        ok, err = M.validate(ws)
+        if not ok then
+            return nil, err
+        end
+        -- Don't replace newer edits made during the trial or while the prompt was open.
+        local current, capture_err, current_untracked = capture_stash(d)
+        if capture_err then
+            return nil, "could not recheck Review edits: " .. capture_err
+        end
+        if current ~= snapshot then
+            local trees = stash_trees(d.path, snapshot, untracked)
+            if not (trees and current and trees == stash_trees(d.path, current, current_untracked)) then
+                return nil, "Review edits changed during the preview; try switching again"
+            end
+        end
+        stash = "refs/worktree/incognito-stashes/" .. snapshot
+        local _, ref_err = git({ "update-ref", stash, snapshot }, d.path)
+        if ref_err then
+            return nil, "could not save Review edits: " .. ref_err
+        end
     end
     d.phase, d.pending, d.stash = "transition", sha, stash
     ok, err = M.save(ws)
@@ -422,22 +493,14 @@ function M.transition(ws, sha, range, before_reset)
         return nil, "transition verification failed; inspect manually"
     end
     local warning
-    if stash then
-        local _, apply_err = git({ "stash", "apply", "--index", stash }, d.path)
-        if apply_err and git({ "status", "--porcelain=v1", "--untracked-files=all", "-z" }, d.path) == "" then
-            -- An index patch can fail before Git starts its three-way merge.
-            -- Retry on the pristine target so conflicting edits appear in the file.
-            local _, merge_err = git({ "-c", "stash.index=false", "stash", "apply", stash }, d.path)
-            apply_err = merge_err or ("Staging could not be restored: " .. apply_err)
-        end
-        if apply_err then
-            warning = "Could not fully apply Review edits. Inspect git status in "
-                .. d.path
-                .. ". Original stash retained at "
-                .. stash
-                .. ": "
-                .. apply_err
-        end
+    local apply_err = stash and apply_stash(d.path, snapshot)
+    if apply_err then
+        warning = "Could not fully apply Review edits. Inspect git status in "
+            .. d.path
+            .. ". Original stash retained at "
+            .. stash
+            .. ": "
+            .. apply_err
     end
     d.N, d.phase, d.pending, d.stash = sha, "ready", nil, nil
     if range then
@@ -453,7 +516,7 @@ function M.transition(ws, sha, range, before_reset)
             warning = "Review edits applied; backup retained at " .. stash .. ": " .. drop_err
         end
     end
-    return true, warning
+    return true, warning, stash ~= nil and not warning
 end
 
 local guarded = {}

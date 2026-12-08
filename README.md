@@ -66,10 +66,12 @@ Saved edits survive leaving review and restarting Neovim; there is no autosave.
 
 If review buffers have unsaved changes when you switch commits, Incognito asks
 whether to stay, save and switch, or discard the unsaved changes and switch.
-Incognito carries staged edits, unstaged edits and new files to the selected
-commit. If Git cannot apply everything, the picker opens the selected commit
-and reports the private stash ref holding the original edits. Run `git status`
-in the review directory to inspect the result. Ignored files stay in place.
+Incognito checks whether staged edits, unstaged edits and new files can be
+applied to the selected commit. If they apply cleanly, it switches and reports
+`Applied local changes.` Otherwise, choose **Stay** or **Switch anyway**.
+If the switch leaves conflicts, Incognito reports the private stash ref holding
+the original edits. Run `git status` in the review directory to inspect the
+result. Ignored files stay in place.
 Switching to the original checkout with `<leader>it` opens the real
 file: edits there affect your original checkout.
 
