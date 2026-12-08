@@ -96,7 +96,15 @@ function M.test_commit_picker_carries_staged_unstaged_and_untracked_edits()
     h.write(path, "cache/keep", "retained\n")
     mr.commits()
     local picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
-    picker.opts.confirm(picker, { index = 2 })
+    local notify, applied = vim.notify, false
+    vim.notify = function(message)
+        applied = applied or message == "Incognito: Applied local changes."
+    end
+    local ok, prompts = pcall(h.with_confirm, 0, picker.opts.confirm, picker, { index = 2 })
+    vim.notify = notify
+    assert(ok, prompts)
+    h.assert_eq(#prompts, 0, "clean transfer must not ask for confirmation")
+    assert(applied, "clean transfer must report success")
     for _, index in ipairs({ 2, 1 }) do
         if index == 1 then
             mr.step_commit(-1)
@@ -192,13 +200,58 @@ function M.test_picker_offers_to_follow_a_moved_branch_in_legacy_reviews()
     mr.off()
 end
 
-function M.test_conflict_keeps_original_stash_and_opens_selected_commit()
+function M.test_conflict_preview_allows_staying_without_changing_review()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    local path = mode.worktree
+    h.write(path, "a.lua", "staged edit\n")
+    git({ "add", "a.lua" }, path)
+    h.write(path, "a.lua", "working edit\n")
+    h.write(path, "untracked.lua", "new file\n")
+    local worktrees = git({ "worktree", "list", "--porcelain" }, dir)
+    for _, choice in ipairs({ 1, 0 }) do
+        local prompts = h.with_confirm(choice, mr.step_commit, 1)
+        h.assert_eq(#prompts, 1)
+        h.assert_eq(prompts[1][3], 1, "Stay must be the default")
+        h.assert_eq(mode.index, 1)
+        h.assert_eq(mode.ws.data.phase, "ready")
+        h.assert_eq(git({ "rev-parse", "HEAD" }, path), mode.selected)
+        h.assert_eq(git({ "show", ":a.lua" }, path), "staged edit")
+        h.assert_eq(data(path, "a.lua"), "working edit")
+        h.assert_eq(data(path, "untracked.lua"), "new file")
+        h.assert_eq(git({ "for-each-ref", "refs/worktree/incognito-stashes/" }, path), "")
+        h.assert_eq(git({ "worktree", "list", "--porcelain" }, dir), worktrees, "preview must be removed")
+    end
+    mr.off()
+end
+
+function M.test_conflict_confirmation_does_not_overwrite_newer_edits()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    local path = mode.worktree
+    h.write(path, "a.lua", "my edit\n")
+    local confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+        h.write(path, "a.lua", "newer edit\n")
+        return 2
+    end
+    local ok, err = pcall(mr.step_commit, 1)
+    vim.fn.confirm = confirm
+    assert(ok, err)
+    h.assert_eq(mode.index, 1)
+    h.assert_eq(git({ "rev-parse", "HEAD" }, path), mode.selected)
+    h.assert_eq(data(path, "a.lua"), "newer edit")
+    mr.off()
+end
+
+function M.test_confirmed_conflict_keeps_original_stash_and_opens_selected_commit()
     local dir = fixture()
     local mode = enter_first(dir)
     local path = mode.worktree
     h.write(path, "a.lua", "my edit\n")
     git({ "add", "a.lua" }, path)
-    mr.step_commit(1)
+    local prompts = h.with_confirm(2, mr.step_commit, 1)
+    h.assert_eq(#prompts, 1)
     h.assert_eq(mode.index, 2)
     h.assert_eq(mode.selected, git({ "rev-parse", "HEAD" }, path))
     assert(git({ "ls-files", "--unmerged" }, path) ~= "")
@@ -220,7 +273,11 @@ function M.test_untracked_collision_keeps_both_versions()
     local path = mode.worktree
     h.write(path, "future.lua", "local draft\n")
     git({ "config", "status.showUntrackedFiles", "no" }, dir)
-    mr.step_commit(1)
+    local prompts = h.with_confirm(1, mr.step_commit, 1)
+    h.assert_eq(#prompts, 1)
+    h.assert_eq(mode.index, 1)
+    h.assert_eq(data(path, "future.lua"), "local draft")
+    h.with_confirm(2, mr.step_commit, 1)
     h.assert_eq(mode.index, 2)
     h.assert_eq(data(path, "future.lua"), "future")
     local ref = git({ "for-each-ref", "--format=%(refname)", "refs/worktree/incognito-stashes/" }, path)
@@ -986,7 +1043,7 @@ end
 function M.test_ambiguous_commit_prefix_requires_explicit_choice()
     local dir = fixture()
     local mode = enter_first(dir)
-    h.write(mode.worktree, "a.lua", "keep ambiguous\n")
+    h.write(mode.worktree, ".gitignore", "keep ambiguous\n")
     local tree = git({ "rev-parse", "HEAD^{tree}" }, dir)
     local prefixes, ambiguous, chosen = {}
     for i = 1, 2000 do
@@ -1005,7 +1062,7 @@ function M.test_ambiguous_commit_prefix_requires_explicit_choice()
     end
     assert(ambiguous, "fixture did not produce a commit-prefix collision")
     assert(not mr.change_head(ambiguous))
-    h.assert_eq(data(mode.worktree, "a.lua"), "keep ambiguous")
+    h.assert_eq(data(mode.worktree, ".gitignore"), "keep ambiguous")
     h.assert_eq(mr._commit_mode().selected, mode.selected)
     assert(mr.change_head(chosen), "explicit SHA outside ref/range is allowed")
     h.assert_eq(mr._commit_mode().range.R, chosen)
