@@ -362,7 +362,7 @@ local function stash_trees(root, stash, untracked)
     return git(args, root)
 end
 
-function M.transition(ws, sha, range, before_reset, confirm_apply)
+function M.transition(ws, sha, range, before_reset, on_conflict)
     local ok, err = M.validate(ws)
     if not ok then
         return nil, err
@@ -435,13 +435,17 @@ function M.transition(ws, sha, range, before_reset, confirm_apply)
         return nil, "could not save Review edits: " .. stash_err
     end
     local stash
+    local action = "apply"
     if snapshot then
         local checked, apply_err = preview_apply(d.path, sha, snapshot)
         if not checked then
             return nil, apply_err
         end
-        if apply_err and not (confirm_apply and confirm_apply()) then
-            return nil
+        if apply_err then
+            action = on_conflict and on_conflict()
+            if action ~= "stash" and action ~= "discard" then
+                return nil
+            end
         end
         ok, err = M.validate(ws)
         if not ok then
@@ -458,7 +462,8 @@ function M.transition(ws, sha, range, before_reset, confirm_apply)
                 return nil, "Review edits changed during the preview; try switching again"
             end
         end
-        stash = "refs/worktree/incognito-stashes/" .. snapshot
+        local prefix = action == "stash" and "refs/worktree/incognito-saved/" or "refs/worktree/incognito-stashes/"
+        stash = prefix .. snapshot
         local _, ref_err = git({ "update-ref", stash, snapshot }, d.path)
         if ref_err then
             return nil, "could not save Review edits: " .. ref_err
@@ -493,7 +498,7 @@ function M.transition(ws, sha, range, before_reset, confirm_apply)
         return nil, "transition verification failed; inspect manually"
     end
     local warning
-    local apply_err = stash and apply_stash(d.path, snapshot)
+    local apply_err = action == "apply" and stash and apply_stash(d.path, snapshot)
     if apply_err then
         warning = "Could not fully apply Review edits. Inspect git status in "
             .. d.path
@@ -510,13 +515,13 @@ function M.transition(ws, sha, range, before_reset, confirm_apply)
     if not ok then
         return nil, err
     end
-    if stash and not warning then
+    if stash and action ~= "stash" and not warning then
         local _, drop_err = git({ "update-ref", "-d", stash, vim.fs.basename(stash) }, d.path)
         if drop_err then
-            warning = "Review edits applied; backup retained at " .. stash .. ": " .. drop_err
+            warning = "Could not remove backup at " .. stash .. ": " .. drop_err
         end
     end
-    return true, warning, stash ~= nil and not warning
+    return true, warning, action == "stash" and stash or nil
 end
 
 local guarded = {}
