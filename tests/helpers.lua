@@ -23,6 +23,9 @@ function M.with_confirm(choice, fn, ...)
     local confirm, prompts = vim.fn.confirm, {}
     vim.fn.confirm = function(...)
         prompts[#prompts + 1] = { ... }
+        if type(choice) == "table" then
+            return assert(choice[#prompts], "unexpected confirmation")
+        end
         return choice
     end
     local ok, err = pcall(fn, ...)
