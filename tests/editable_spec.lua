@@ -36,6 +36,7 @@ function M.test_default_worktree_is_private_and_cannot_be_staged_in_source()
     h.assert_eq(vim.fs.dirname(mode.worktree), common .. "/incognito")
     assert(vim.fs.basename(mode.worktree):match("^feature%-%x+$"), "readable owner name")
     assert(vim.startswith(mode.ws.data.gitdir, common .. "/worktrees/"), "Git owns the administrative directory")
+    assert(mode.ws.data.source == nil, "new manifests do not store the Source path")
     assert(wsmod.validate(mode.ws))
     assert(not vim.uv.fs_lstat(dir .. ".incognito"), "no sibling directory created")
     h.write(mode.worktree, "experiment.lua", "review only\n")
@@ -660,6 +661,40 @@ vim.cmd("qa!")
     h.assert_eq(vim.fs.dirname(path), dir .. ".incognito")
     h.assert_eq(data(path, "a.lua"), "legacy experiment")
     assert(git({ "diff", "--cached", "--name-only" }, path) ~= "", "staged edit survives")
+    mr.off()
+end
+
+function M.test_reopen_review_after_moving_branch_to_linked_worktree()
+    local dir = fixture()
+    local script, root = child_script(
+        dir,
+        [[
+assert(mr.change_head("feature"))
+local m = mr._commit_mode()
+m.ws.data.source = m.root -- Match manifests written before the Source path became session-local.
+assert(require("incognito.workspace").save(m.ws))
+vim.fn.writefile({"saved experiment"}, m.worktree .. "/a.lua")
+assert(mr.git({"add", "a.lua"}, m.worktree))
+vim.cmd("qa!")
+]]
+    )
+    local result = vim.system(
+        { vim.v.progpath, "--headless", "--clean", "-u", root .. "/tests/minimal_init.lua", "-l", script },
+        { text = true }
+    ):wait(15000)
+    h.assert_eq(result.code, 0, result.stderr)
+
+    local linked = vim.fn.tempname()
+    git({ "checkout", "--quiet", "main" }, dir)
+    git({ "worktree", "add", "--quiet", linked, "feature" }, dir)
+    linked = assert(vim.uv.fs_realpath(linked))
+    vim.cmd("edit! " .. vim.fn.fnameescape(linked .. "/a.lua"))
+    assert(mr.change_head("feature"))
+    local mode = mr._commit_mode()
+    h.assert_eq(mode.root, linked)
+    h.assert_eq(data(mode.worktree, "a.lua"), "saved experiment")
+    h.assert_eq(git({ "show", ":a.lua" }, mode.worktree), "saved experiment")
+    assert(wsmod.open(dir, mode.range.owner, mode.range, mr.config.commit_mode) == mode.ws)
     mr.off()
 end
 

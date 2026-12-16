@@ -130,7 +130,8 @@ function M.save(ws)
     return write(ws.manifest, ws.data)
 end
 
-function M.validate(ws)
+function M.validate(ws, source)
+    source = source or ws.source
     local d = ws.data
     local disk = read(ws.manifest)
     if not disk or disk.phase ~= d.phase or disk.N ~= d.N or disk.R ~= d.R then
@@ -146,7 +147,7 @@ function M.validate(ws)
     if not plain_path(ws.manifest) or not plain_path(d.gitdir or "") then
         return nil, "symlink in Review metadata"
     end
-    if uv.fs_realpath(d.path) ~= d.path or not safe_layout(d.source, d.common, d.path) then
+    if uv.fs_realpath(d.path) ~= d.path or not safe_layout(source, d.common, d.path) then
         return nil, "unsafe Review/Source paths"
     end
     local common = git({ "rev-parse", "--path-format=absolute", "--git-common-dir" }, d.path)
@@ -154,14 +155,14 @@ function M.validate(ws)
         return nil, "Review Git registration no longer matches its manifest"
     end
     local admin = git({ "rev-parse", "--absolute-git-dir" }, d.path)
-    local source_admin = git({ "rev-parse", "--absolute-git-dir" }, d.source)
+    local source_admin = git({ "rev-parse", "--absolute-git-dir" }, source)
     local dotgit = vim.fs.joinpath(d.path, ".git")
     local read_ok, back = pcall(vim.fn.readfile, (d.gitdir or "") .. "/gitdir")
     back = read_ok and back or {}
     if not d.gitdir or admin ~= d.gitdir or admin == source_admin or back[1] ~= dotgit then
         return nil, "Review administrative directory ownership mismatch"
     end
-    local registered = git({ "worktree", "list", "--porcelain", "-z" }, d.source) or ""
+    local registered = git({ "worktree", "list", "--porcelain", "-z" }, d.path) or ""
     if not registered:find("worktree " .. d.path .. "\0", 1, true) then
         return nil, "Review is not registered"
     end
@@ -375,7 +376,7 @@ function M.transition(ws, sha, range, before_reset, on_conflict)
         end
         return true
     end
-    if git({ "rev-parse", "--verify", "--end-of-options", sha .. "^{commit}" }, d.source) ~= sha then
+    if git({ "rev-parse", "--verify", "--end-of-options", sha .. "^{commit}" }, d.path) ~= sha then
         return nil, "invalid transition commit"
     end
     ok, err = scan(d.path)
@@ -598,8 +599,9 @@ function M.open(source, owner, range, config)
         -- Keep earlier default locations accessible without moving saved experiments.
         -- The manifest and Git ownership are fully validated below before use.
         local saved = read(manifest)
+        local legacy_source = saved and type(saved.source) == "string" and saved.source or source
         for _, legacy in ipairs({
-            source .. ".incognito",
+            legacy_source .. ".incognito",
             vim.fs.joinpath(vim.fn.stdpath("data"), "incognito", "worktrees"),
         }) do
             if saved and saved.path == vim.fs.joinpath(legacy, id:sub(1, 24)) then
@@ -621,16 +623,17 @@ function M.open(source, owner, range, config)
         return nil, "Review must be outside Source and Git metadata, except <git-common-dir>/incognito"
     end
     vim.fn.mkdir(meta, "p")
-    local ws = { manifest = manifest, lock = vim.fs.joinpath(meta, id .. ".lock") }
+    local ws = { source = source, manifest = manifest, lock = vim.fs.joinpath(meta, id .. ".lock") }
     local cached = held[ws.manifest]
     if cached then
-        if cached.data.path ~= path or cached.data.source ~= source then
+        if cached.data.path ~= path then
             return nil, "Review configuration changed; reopen editor or restore configuration"
         end
-        local valid, why = M.validate(cached)
+        local valid, why = M.validate(cached, source)
         if not valid then
             return nil, why
         end
+        cached.source = source
         return cached
     end
     ws.lock_owner, err = acquire(ws.lock)
@@ -648,8 +651,11 @@ function M.open(source, owner, range, config)
     end
     if ws.data then
         local d = ws.data
-        if d.version ~= 1 or d.common ~= common or d.owner ~= owner or d.source ~= source or d.path ~= path then
-            return fail("Review manifest identity/path mismatch; no automatic migration")
+        if d.version ~= 1 or d.common ~= common or d.owner ~= owner then
+            return fail("Review manifest does not match the repository or branch")
+        end
+        if d.path ~= path then
+            return fail("Check worktree_dir: saved Review path differs")
         end
         ok, err = M.validate(ws)
         if not ok then
@@ -667,7 +673,6 @@ function M.open(source, owner, range, config)
             version = 1,
             common = common,
             owner = owner,
-            source = source,
             path = path,
             target = range.target,
             L = range.L,
