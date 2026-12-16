@@ -138,6 +138,9 @@ end
 
 local BASE_KEY = ".base"
 
+-- The saved default is shared by all worktrees. An explicit :Incognito on
+-- or structural target belongs to the active review, not to that default.
+local active_review = nil
 local target_cache = {}
 
 local function detect_target(root)
@@ -158,6 +161,12 @@ local function detect_target(root)
 end
 
 local function resolve_target(root)
+    if commit_mode and (root == commit_mode.worktree or root == commit_mode.root) then
+        return commit_mode.range.target
+    end
+    if active_review and root == active_review.root then
+        return active_review.target
+    end
     local saved = load_state(root)[BASE_KEY]
     if type(saved) == "string" then
         return saved
@@ -174,11 +183,10 @@ local function update_state(root, key, value)
 end
 
 local function range_for(root)
-    if ranges[root] then
-        return ranges[root]
-    end
-    local saved = (load_state(root)[".ranges"] or {})[root]
-    if saved then
+    local saved = ranges[root] or (load_state(root)[".ranges"] or {})[root]
+    -- An unrelated saved range must not override this session's target.
+    local active = not commit_mode and active_review and root == active_review.root
+    if saved and (not active or saved.target == active_review.target) then
         ranges[root] = saved
         return saved
     end
@@ -352,8 +360,12 @@ end
 
 local function change_base(target)
     local root = review_root()
-    local base, name = current_base(root, target or resolve_target(root))
+    target = target or resolve_target(root)
+    local base, name = current_base(root, target)
     if base then
+        if not commit_mode then
+            active_review = { root = root, target = target, base = base }
+        end
         require("gitsigns").change_base(base, true, gitsigns_error)
     end
     return base, name
@@ -1354,6 +1366,7 @@ function M.set_base()
 end
 
 function M.off()
+    active_review = nil
     if commit_mode then
         leave_commit_mode()
     end
@@ -1517,7 +1530,13 @@ function M.files(target)
     target = target or resolve_target(root)
     -- In commit mode the worktree sits at the commit, so diffing its
     -- parent against it lists that commit's files only.
-    local base = current_base(root, target)
+    -- Use the same resolved SHA as the signs, even if the branch moved.
+    local base
+    if not commit_mode and active_review and active_review.root == root and active_review.target == target then
+        base = active_review.base
+    else
+        base = current_base(root, target)
+    end
     if not base then
         return
     end
