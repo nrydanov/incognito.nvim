@@ -130,7 +130,8 @@ function M.save(ws)
     return write(ws.manifest, ws.data)
 end
 
-function M.validate(ws)
+function M.validate(ws, source)
+    source = source or ws.source
     local d = ws.data
     local disk = read(ws.manifest)
     if not disk or disk.phase ~= d.phase or disk.N ~= d.N or disk.R ~= d.R then
@@ -146,7 +147,7 @@ function M.validate(ws)
     if not plain_path(ws.manifest) or not plain_path(d.gitdir or "") then
         return nil, "symlink in Review metadata"
     end
-    if uv.fs_realpath(d.path) ~= d.path or not safe_layout(d.source, d.common, d.path) then
+    if uv.fs_realpath(d.path) ~= d.path or not safe_layout(source, d.common, d.path) then
         return nil, "unsafe Review/Source paths"
     end
     local common = git({ "rev-parse", "--path-format=absolute", "--git-common-dir" }, d.path)
@@ -154,14 +155,14 @@ function M.validate(ws)
         return nil, "Review Git registration no longer matches its manifest"
     end
     local admin = git({ "rev-parse", "--absolute-git-dir" }, d.path)
-    local source_admin = git({ "rev-parse", "--absolute-git-dir" }, d.source)
+    local source_admin = git({ "rev-parse", "--absolute-git-dir" }, source)
     local dotgit = vim.fs.joinpath(d.path, ".git")
     local read_ok, back = pcall(vim.fn.readfile, (d.gitdir or "") .. "/gitdir")
     back = read_ok and back or {}
     if not d.gitdir or admin ~= d.gitdir or admin == source_admin or back[1] ~= dotgit then
         return nil, "Review administrative directory ownership mismatch"
     end
-    local registered = git({ "worktree", "list", "--porcelain", "-z" }, d.source) or ""
+    local registered = git({ "worktree", "list", "--porcelain", "-z" }, d.path) or ""
     if not registered:find("worktree " .. d.path .. "\0", 1, true) then
         return nil, "Review is not registered"
     end
@@ -268,7 +269,7 @@ end
 -- Build a stash without pushing to refs/stash, which is shared with Source.
 -- Git's stash create captures both tracked trees. Like stash push -u, add a
 -- third parent for untracked files, using a temporary, initially empty index.
-local function save_stash(d)
+local function capture_stash(d)
     local index = vim.fn.tempname()
     local paths
     local function run(args, opts)
@@ -310,9 +311,7 @@ local function save_stash(d)
         if stash == "" then
             return nil
         end
-        local ref = "refs/worktree/incognito-stashes/" .. stash
-        run({ "update-ref", ref, stash })
-        return ref
+        return stash
     end)
     uv.fs_unlink(index)
     if not ok then
@@ -321,7 +320,50 @@ local function save_stash(d)
     return result, nil, paths
 end
 
-function M.transition(ws, sha, range, before_reset)
+local function apply_stash(path, stash, preview)
+    local function run(args)
+        args[#args + 1] = stash
+        if preview then
+            -- Linked worktrees share rr-cache. Don't record a conflict from the trial.
+            args = vim.list_extend({ "-c", "rerere.enabled=false" }, args)
+        end
+        return git(args, path)
+    end
+    local _, err = run({ "stash", "apply", "--index" })
+    if err and git({ "status", "--porcelain=v1", "--untracked-files=all", "-z" }, path) == "" then
+        -- Retry if the index patch failed before Git could start its three-way merge.
+        local _, merge_err = run({ "-c", "stash.index=false", "stash", "apply" })
+        err = merge_err or ("Staging could not be restored: " .. err)
+    end
+    return err
+end
+
+local function preview_apply(root, sha, stash)
+    local path = vim.fn.tempname()
+    local _, err = git({ "worktree", "add", "--quiet", "--detach", path, sha }, root)
+    if err then
+        return nil, "could not create Review preview: " .. err
+    end
+    local ok, apply_err = pcall(apply_stash, path, stash, true)
+    local _, remove_err = git({ "worktree", "remove", "--force", path }, root)
+    if remove_err then
+        return nil, "could not remove Review preview at " .. path .. ": " .. remove_err
+    end
+    if not ok then
+        return nil, "could not check Review edits: " .. tostring(apply_err)
+    end
+    return true, apply_err
+end
+
+local function stash_trees(root, stash, untracked)
+    local args = { "rev-parse", stash .. "^{tree}", stash .. "^2^{tree}" }
+    if untracked ~= "" then
+        args[#args + 1] = stash .. "^3^{tree}"
+    end
+    return git(args, root)
+end
+
+function M.transition(ws, sha, range, before_reset, on_conflict)
     local ok, err = M.validate(ws)
     if not ok then
         return nil, err
@@ -334,7 +376,7 @@ function M.transition(ws, sha, range, before_reset)
         end
         return true
     end
-    if git({ "rev-parse", "--verify", "--end-of-options", sha .. "^{commit}" }, d.source) ~= sha then
+    if git({ "rev-parse", "--verify", "--end-of-options", sha .. "^{commit}" }, d.path) ~= sha then
         return nil, "invalid transition commit"
     end
     ok, err = scan(d.path)
@@ -389,9 +431,44 @@ function M.transition(ws, sha, range, before_reset)
             p = vim.fs.dirname(p)
         end
     end
-    local stash, stash_err, untracked = save_stash(d)
+    local snapshot, stash_err, untracked = capture_stash(d)
     if stash_err then
         return nil, "could not save Review edits: " .. stash_err
+    end
+    local stash
+    local action = "apply"
+    if snapshot then
+        local checked, apply_err = preview_apply(d.path, sha, snapshot)
+        if not checked then
+            return nil, apply_err
+        end
+        if apply_err then
+            action = on_conflict and on_conflict()
+            if action ~= "stash" and action ~= "discard" then
+                return nil
+            end
+        end
+        ok, err = M.validate(ws)
+        if not ok then
+            return nil, err
+        end
+        -- Don't replace newer edits made during the trial or while the prompt was open.
+        local current, capture_err, current_untracked = capture_stash(d)
+        if capture_err then
+            return nil, "could not recheck Review edits: " .. capture_err
+        end
+        if current ~= snapshot then
+            local trees = stash_trees(d.path, snapshot, untracked)
+            if not (trees and current and trees == stash_trees(d.path, current, current_untracked)) then
+                return nil, "Review edits changed during the preview; try switching again"
+            end
+        end
+        local prefix = action == "stash" and "refs/worktree/incognito-saved/" or "refs/worktree/incognito-stashes/"
+        stash = prefix .. snapshot
+        local _, ref_err = git({ "update-ref", stash, snapshot }, d.path)
+        if ref_err then
+            return nil, "could not save Review edits: " .. ref_err
+        end
     end
     d.phase, d.pending, d.stash = "transition", sha, stash
     ok, err = M.save(ws)
@@ -422,22 +499,14 @@ function M.transition(ws, sha, range, before_reset)
         return nil, "transition verification failed; inspect manually"
     end
     local warning
-    if stash then
-        local _, apply_err = git({ "stash", "apply", "--index", stash }, d.path)
-        if apply_err and git({ "status", "--porcelain=v1", "--untracked-files=all", "-z" }, d.path) == "" then
-            -- An index patch can fail before Git starts its three-way merge.
-            -- Retry on the pristine target so conflicting edits appear in the file.
-            local _, merge_err = git({ "-c", "stash.index=false", "stash", "apply", stash }, d.path)
-            apply_err = merge_err or ("Staging could not be restored: " .. apply_err)
-        end
-        if apply_err then
-            warning = "Could not fully apply Review edits. Inspect git status in "
-                .. d.path
-                .. ". Original stash retained at "
-                .. stash
-                .. ": "
-                .. apply_err
-        end
+    local apply_err = action == "apply" and stash and apply_stash(d.path, snapshot)
+    if apply_err then
+        warning = "Could not fully apply Review edits. Inspect git status in "
+            .. d.path
+            .. ". Original stash retained at "
+            .. stash
+            .. ": "
+            .. apply_err
     end
     d.N, d.phase, d.pending, d.stash = sha, "ready", nil, nil
     if range then
@@ -447,13 +516,13 @@ function M.transition(ws, sha, range, before_reset)
     if not ok then
         return nil, err
     end
-    if stash and not warning then
+    if stash and action ~= "stash" and not warning then
         local _, drop_err = git({ "update-ref", "-d", stash, vim.fs.basename(stash) }, d.path)
         if drop_err then
-            warning = "Review edits applied; backup retained at " .. stash .. ": " .. drop_err
+            warning = "Could not remove backup at " .. stash .. ": " .. drop_err
         end
     end
-    return true, warning
+    return true, warning, action == "stash" and stash or nil
 end
 
 local guarded = {}
@@ -530,8 +599,9 @@ function M.open(source, owner, range, config)
         -- Keep earlier default locations accessible without moving saved experiments.
         -- The manifest and Git ownership are fully validated below before use.
         local saved = read(manifest)
+        local legacy_source = saved and type(saved.source) == "string" and saved.source or source
         for _, legacy in ipairs({
-            source .. ".incognito",
+            legacy_source .. ".incognito",
             vim.fs.joinpath(vim.fn.stdpath("data"), "incognito", "worktrees"),
         }) do
             if saved and saved.path == vim.fs.joinpath(legacy, id:sub(1, 24)) then
@@ -553,16 +623,17 @@ function M.open(source, owner, range, config)
         return nil, "Review must be outside Source and Git metadata, except <git-common-dir>/incognito"
     end
     vim.fn.mkdir(meta, "p")
-    local ws = { manifest = manifest, lock = vim.fs.joinpath(meta, id .. ".lock") }
+    local ws = { source = source, manifest = manifest, lock = vim.fs.joinpath(meta, id .. ".lock") }
     local cached = held[ws.manifest]
     if cached then
-        if cached.data.path ~= path or cached.data.source ~= source then
+        if cached.data.path ~= path then
             return nil, "Review configuration changed; reopen editor or restore configuration"
         end
-        local valid, why = M.validate(cached)
+        local valid, why = M.validate(cached, source)
         if not valid then
             return nil, why
         end
+        cached.source = source
         return cached
     end
     ws.lock_owner, err = acquire(ws.lock)
@@ -580,8 +651,11 @@ function M.open(source, owner, range, config)
     end
     if ws.data then
         local d = ws.data
-        if d.version ~= 1 or d.common ~= common or d.owner ~= owner or d.source ~= source or d.path ~= path then
-            return fail("Review manifest identity/path mismatch; no automatic migration")
+        if d.version ~= 1 or d.common ~= common or d.owner ~= owner then
+            return fail("Review manifest does not match the repository or branch")
+        end
+        if d.path ~= path then
+            return fail("Check worktree_dir: saved Review path differs")
         end
         ok, err = M.validate(ws)
         if not ok then
@@ -599,7 +673,6 @@ function M.open(source, owner, range, config)
             version = 1,
             common = common,
             owner = owner,
-            source = source,
             path = path,
             target = range.target,
             L = range.L,
