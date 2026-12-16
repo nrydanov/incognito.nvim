@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        neovim: [v0.11.7, stable, nightly]
+        neovim: [v0.11.7, v0.12.7, v0.13.0, nightly]
     # nightly may break; it must not fail the run.
     continue-on-error: ${{ matrix.neovim == 'nightly' }}
     env:
