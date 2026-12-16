@@ -197,15 +197,13 @@ Line signs reuse GitSignsAdd, GitSignsChange and GitSignsDelete.
   If Review buffers are modified, choose Stay, Save and switch, or Discard
   and switch. Discard drops only unsaved changes. Incognito tries applying the
   index, working files and non-ignored untracked files to the selected commit
-  in a temporary worktree. If the trial succeeds, Incognito switches and
-  reports "Applied local changes." Otherwise, choose Stay or Switch anyway.
-  Ignored files remain. If a switch leaves conflicts, inspect git status in
-  Review. Resolve unmerged files and stage the resolutions before switching
-  again. The warning gives the private stash ref holding the original edits.
-  In the Review directory, use
-  git stash show --include-untracked -p <ref> to inspect it. After recovery,
-  git update-ref -d <ref> releases that backup. Successful transfers clean
-  up their private ref automatically. Review buffers start with fresh undo.
+  in a temporary worktree. If they apply cleanly, the edits follow without a
+  prompt. Otherwise, choose Stay, Stash and switch, or Discard and switch.
+  Confirm discard with Yes (default: No). Neither switch reapplies the edits.
+  Ignored files remain. Stash reports a private ref, separate from git stash list.
+  In the Review directory, run git stash apply --index <ref> to restore it.
+  After recovery, git update-ref -d <ref> releases the backup. Review buffers
+  start with fresh undo.
 - One Review per repository+owner branch. Branch head selections own Review;
   revision/SHA selections use the Source branch. Detached Source requires an
   explicit owner (picker or Lua change_head(rev, owner)). Another owner keeps

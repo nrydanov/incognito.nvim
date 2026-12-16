@@ -610,14 +610,24 @@ local function show_commit(index, range, selected)
         return false
     end
     local windows
-    local ok, err, applied = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
+    local ok, err, saved_ref = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
         windows = discard_buffers(mode.worktree)
     end, function()
-        return vim.fn.confirm(
-            "Incognito: Local changes may not apply cleanly.\nSwitch commits anyway?",
-            "&Stay\nS&witch anyway",
+        local choice = vim.fn.confirm(
+            "Incognito: Review edits did not apply cleanly to the selected commit.",
+            "&Stay\nSt&ash and switch\n&Discard and switch",
             1
-        ) == 2
+        )
+        if choice == 2 then
+            return "stash"
+        end
+        if
+            choice == 3
+            and vim.fn.confirm("Discard all saved Review edits, including non-ignored new files?", "&No\n&Yes", 1)
+                == 2
+        then
+            return "discard"
+        end
     end)
     if not ok then
         restore_windows(mode.worktree, windows)
@@ -653,8 +663,8 @@ local function show_commit(index, range, selected)
     )
     if err then
         vim.notify("Incognito: " .. err, vim.log.levels.WARN)
-    elseif applied then
-        vim.notify("Incognito: Applied local changes.")
+    elseif saved_ref then
+        vim.notify("Incognito: To restore the edits in Review, run git stash apply --index " .. saved_ref)
     end
     local drift = #mode.linked > 0 and lockfile_drift(mode.root, commit.sha) or {}
     if #drift > 0 then
