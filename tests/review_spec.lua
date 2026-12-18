@@ -148,4 +148,60 @@ function M.test_commits_picker_shows_derived_review_marks()
     assert(ok, err)
 end
 
+function M.test_rename_previews_use_both_literal_paths_even_when_git_renames_are_disabled()
+    review.off()
+    local old, new = "old [a].lua", "new [a].lua"
+    local before = "local first = 1\nlocal second = 2\nlocal third = 3\nlocal fourth = 4\n"
+    local dir = vim.fn.resolve(h.repo({ [old] = before, ["new a.lua"] = "other\n" }))
+    assert(review.git({ "config", "diff.renames", "false" }, dir))
+    assert(review.git({ "mv", old, new }, dir))
+    h.write(dir, "new a.lua", "unrelated\n")
+    vim.cmd("edit! " .. vim.fn.fnameescape(dir .. "/" .. new))
+    local previous, picker, result = Snacks
+    Snacks = {
+        picker = {
+            pick = function(opts)
+                picker = opts
+                return { closed = true }
+            end,
+            preview = {
+                cmd = function(cmd, ctx, opts)
+                    -- Inspect the real external diff without terminal colors/layout.
+                    local env = opts.env
+                        and vim.tbl_extend("force", opts.env, { DFT_DISPLAY = "json", DFT_COLOR = "never" })
+                    result = vim.system(cmd, { cwd = ctx.item.cwd, text = true, env = env }):wait()
+                end,
+            },
+        },
+    }
+    local function preview()
+        review.files("HEAD")
+        local item = assert(vim.tbl_filter(function(i)
+            return i.file == new
+        end, picker.items)[1])
+        h.assert_eq(item.status, " R")
+        h.assert_eq(item.rename, old)
+        picker.preview({ item = item })
+        h.assert_eq(result.code, 0, result.stderr)
+        assert(not result.stdout:find("unrelated", 1, true), result.stdout)
+        return result.stdout
+    end
+    local ok, err = pcall(function()
+        local pure = preview()
+        assert(pure:find("rename from " .. old, 1, true), pure)
+        assert(pure:find("rename to " .. new, 1, true), pure)
+        assert(not pure:find("new file mode", 1, true), pure)
+        h.write(dir, new, (before:gsub("second = 2", "second = 9")))
+        local edited = preview()
+        assert(edited:find("-local second = 2", 1, true) and edited:find("+local second = 9", 1, true), edited)
+        review.on_structural("HEAD")
+        local structural = vim.json.decode(preview())
+        h.assert_eq(structural.path, new)
+        h.assert_eq(structural.status, "changed", "not created")
+    end)
+    Snacks = previous
+    review.off()
+    assert(ok, err)
+end
+
 return M
