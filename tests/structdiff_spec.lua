@@ -228,28 +228,104 @@ function M.test_string_content_change_is_semantic()
     h.assert_eq(h.marks(bufnr)[1], "Change", "whitespace inside a string is a real change")
 end
 
+-- Read the actual window-scoped extmarks, not just the buffer's signs.
+local function pane_marks(buf, win)
+    local rows, extra = {}, {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+        local d = m[4]
+        if d.virt_text_win_col or d.virt_lines then
+            local wins = vim.api.nvim__ns_get(d.ns_id).wins or {}
+            if vim.tbl_contains(wins, win) then
+                h.assert_eq(#wins, 1)
+                if d.virt_text_win_col then
+                    assert(not rows[m[2] + 1], "duplicate pane for the same window")
+                    rows[m[2] + 1] = d
+                elseif d.virt_lines then
+                    vim.list_extend(extra, d.virt_lines)
+                end
+            end
+        end
+    end
+    return rows, extra
+end
+
+local function pane_text(chunks)
+    local text = {}
+    for _, chunk in ipairs(chunks) do
+        text[#text + 1] = chunk[1]
+    end
+    return table.concat(text)
+end
+
 function M.test_reenable_keeps_split_pane()
     local dir = h.repo({ ["a.lua"] = "local a = 1\n" })
     h.write(dir, "a.lua", "local a = 2\n")
     local bufnr = h.open(dir, "a.lua")
+    local win = vim.api.nvim_get_current_win()
     sd.toggle_split(true)
-    local ns = vim.api.nvim_create_namespace("structdiff")
-    local function pane_marks()
-        local n = 0
-        for _, m in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })) do
-            if m[4].virt_text_win_col then
-                n = n + 1
-            end
-        end
-        return n
+    local function assert_base()
+        local rows = pane_marks(bufnr, win)
+        h.assert_eq(#rows, 1)
+        assert(pane_text(rows[1].virt_text):find("local a = 1", 1, true))
     end
-    h.assert_eq(pane_marks(), 1, "pane drawn after toggle")
-
-    sd.enable("HEAD") -- review re-targets the base this way
+    assert_base()
+    sd.enable("HEAD")
     h.wait_run(bufnr)
-    h.assert_eq(pane_marks(), 1, "pane survives enable")
+    assert_base()
     h.assert_eq(vim.wo.wrap, false, "wrap stays off")
     sd.toggle_split(false)
+    h.assert_eq(pane_marks(bufnr, win), {})
+end
+
+function M.test_split_shows_unchanged_and_reflowed_base_without_semantic_marks()
+    local dir = h.repo({ ["a.lua"] = "local a = 1\nlocal b = 2\n" })
+    local buf = h.open(dir, "a.lua")
+    local win = vim.api.nvim_get_current_win()
+    sd.toggle_split(true)
+    local rows = pane_marks(buf, win)
+    assert(pane_text(rows[1].virt_text):find("local a = 1", 1, true))
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "local a =", "    1" })
+    sd.refresh(buf)
+    h.wait_run(buf)
+    rows = pane_marks(buf, win)
+    assert(pane_text(rows[1].virt_text):find("local a = 1", 1, true))
+    assert(pane_text(rows[3].virt_text):find("local b = 2", 1, true))
+    for _, kind in pairs(h.marks(buf)) do
+        h.assert_eq(kind, "Format")
+    end
+    sd.toggle_split(false)
+end
+
+function M.test_split_scopes_base_and_deleted_lines_to_each_window()
+    local dir = h.repo({ ["a.lua"] = "local a = 1\nlocal b = 2\n" })
+    h.write(dir, "a.lua", "local b = 2\n")
+    local buf = h.open(dir, "a.lua")
+    local wide = vim.api.nvim_get_current_win()
+    vim.cmd("vsplit")
+    local narrow = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_width(narrow, 29)
+    local function check(win)
+        local info = vim.fn.getwininfo(win)[1]
+        local left = math.floor((info.width - info.textoff) / 2)
+        local rows, extra = pane_marks(buf, win)
+        if not rows[1] or not extra[1] then
+            return false
+        end
+        return rows[1].virt_text_win_col == left
+            and pane_text(extra[1]):sub(1, left + #"│") == string.rep(" ", left) .. "│"
+    end
+    sd.toggle_split(true)
+    assert(check(narrow) and check(wide), "independent widths for text and deletions")
+    local before = sd._generation(buf)
+    vim.api.nvim_win_set_width(narrow, 35)
+    vim.api.nvim_exec_autocmds("WinResized", {})
+    assert(vim.wait(1000, function()
+        return check(narrow) and check(wide)
+    end, 15))
+    h.assert_eq(sd._generation(buf), before, "resizing should not recompute the diff")
+    vim.api.nvim_win_close(narrow, false)
+    sd.toggle_split(false)
+    h.assert_eq(pane_marks(buf, wide), {})
 end
 
 function M.test_file_outside_repo_is_ignored()
