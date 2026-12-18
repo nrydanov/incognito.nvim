@@ -290,6 +290,95 @@ function M.test_scratch_buffer_is_ignored()
     h.assert_eq(sd._generation(bufnr), 0)
 end
 
+function M.test_initial_diff_skips_debounce_unchanged_files_and_hidden_buffers()
+    sd.disable()
+    local dir = h.repo({ ["a.lua"] = "local a = 1\n", ["b.lua"] = "local b = 1\n" })
+    vim.cmd("edit! " .. vim.fn.fnameescape(dir .. "/a.lua"))
+    local a = vim.api.nvim_get_current_buf()
+    local b = vim.fn.bufadd(h.write(dir, "b.lua", "local b = 2\n"))
+    vim.fn.bufload(b)
+    local original, debounce, calls = vim.system, sd.config.debounce_ms, 0
+    sd.config.debounce_ms = 60000 -- neither initial view should wait for this timer
+    vim.system = function(cmd, ...)
+        if cmd[1] == sd.config.difft_cmd then
+            calls = calls + 1
+        end
+        return original(cmd, ...)
+    end
+    local ok, err = pcall(function()
+        sd.enable("HEAD")
+        h.wait_run(a)
+        h.assert_eq(calls, 0, "identical text needs no difft process")
+        assert(not sd.active(b), "a loaded hidden buffer should not be scheduled")
+        vim.api.nvim_set_current_buf(b)
+        h.wait_run(b)
+        h.assert_eq(h.marks(b)[1], "Change")
+        h.assert_eq(calls, 1)
+    end)
+    vim.system, sd.config.debounce_ms = original, debounce
+    sd.disable()
+    assert(ok, err)
+end
+
+function M.test_cancelled_difft_cannot_repaint_during_debounce_or_after_reattach()
+    sd.disable()
+    local dir = h.repo({ ["a.lua"] = "local a = 1\n" })
+    vim.cmd("edit! " .. vim.fn.fnameescape(h.write(dir, "a.lua", "local a = 2\n")))
+    local buf = vim.api.nvim_get_current_buf()
+    local original, debounce, pending = vim.system, sd.config.debounce_ms, {}
+    sd.config.debounce_ms = 60000
+    vim.system = function(cmd, opts, done)
+        if cmd[1] ~= sd.config.difft_cmd then
+            return original(cmd, opts, done)
+        end
+        local job = { done = done, path = cmd[#cmd] }
+        function job:is_closing()
+            return self.stopped
+        end
+        function job:close()
+            self.stopped = true
+        end
+        pending[#pending + 1] = job
+        return job
+    end
+    local function deliver_late(job)
+        assert(job.stopped, "obsolete process was not cancelled")
+        job.done({ code = 0, stdout = '{"status":"created"}' })
+        assert(
+            vim.wait(1000, function()
+                return not vim.uv.fs_stat(job.path)
+            end, 10),
+            "temporary file was not cleaned up"
+        )
+        h.assert_eq(sd._generation(buf), 0)
+        h.assert_eq(h.marks(buf), {})
+    end
+    local ok, err = pcall(function()
+        sd.enable("HEAD")
+        assert(vim.wait(3000, function()
+            return #pending == 1
+        end, 10))
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "local a = 3" })
+        sd.refresh(buf)
+        deliver_late(pending[1])
+        sd.enable("HEAD")
+        assert(vim.wait(3000, function()
+            return #pending == 2
+        end, 10))
+        sd.enable("HEAD")
+        assert(vim.wait(3000, function()
+            return #pending == 3
+        end, 10))
+        deliver_late(pending[2])
+        pending[3].done({ code = 0, stdout = '{"status":"unchanged"}' })
+        h.wait_run(buf)
+        h.assert_eq(h.marks(buf)[1], "Format")
+    end)
+    vim.system, sd.config.debounce_ms = original, debounce
+    sd.disable()
+    assert(ok, err)
+end
+
 function M.test_refresh_after_edit_updates_marks()
     local dir = h.repo({ ["a.lua"] = "local a = 1\n" })
     local bufnr = h.open(dir, "a.lua")
