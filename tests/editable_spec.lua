@@ -1090,15 +1090,26 @@ end
 function M.test_base_picker_reads_typed_revision_unless_a_branch_is_selected()
     local dir = fixture()
     local mode = enter_first(dir)
-    mr.set_base()
-    local picker = assert(Snacks.picker.get({ source = "git_branches" })[1])
+    local function open_branches()
+        mr.set_base()
+        -- The branch finder runs Git asynchronously, unlike the static head list.
+        local picker
+        assert(
+            vim.wait(3000, function()
+                picker = Snacks.picker.get({ source = "git_branches" })[1]
+                return picker and picker.shown
+            end, 20),
+            "branch picker did not open"
+        )
+        return picker
+    end
+    local picker = open_branches()
     picker.input:set(" HEAD~1 ")
     picker.opts.confirm(picker, nil)
     h.assert_eq(mode.range.target, "HEAD~1")
     h.assert_eq(mode.range.L, git({ "rev-parse", "HEAD~1" }, dir))
 
-    mr.set_base()
-    picker = assert(Snacks.picker.get({ source = "git_branches" })[1])
+    picker = open_branches()
     picker.input:set("mai")
     picker.opts.confirm(picker, { branch = "main" })
     h.assert_eq(mode.range.target, "main")
