@@ -80,14 +80,15 @@ end
 local function text_changed_lines(bufnr)
     local lines = file_lines(bufnr)
     local new = #lines == 0 and "" or table.concat(lines, "\n") .. "\n"
-    local hunks = vim.diff(state.bufs[bufnr].base_text or "", new, { result_type = "indices" })
+    local diff = (vim.text and vim.text.diff) or vim.diff
+    local hunks = diff(state.bufs[bufnr].base_text or "", new, { result_type = "indices" })
     local set = {}
     for _, h in ipairs(hunks or {}) do
         for lnum = h[3], h[3] + h[4] - 1 do
             set[lnum] = true
         end
     end
-    return set
+    return set, hunks
 end
 
 -- A sign alone, no line highlight: formatting-only lines and deletion stops.
@@ -193,9 +194,7 @@ local function deleted_segments(text, changes, hl, captures)
     return segs
 end
 
--- Side-by-side pane: the base line sits before the buffer line as inline
--- virtual text, cut or padded to `width` cells so the buffer text always
--- starts in the same column. Number column and separator are part of it.
+-- The right pane covers half the text area, including its line numbers.
 local NUM_W = 5
 
 local function fit(segs, width, pad_hl, tabstop)
@@ -215,8 +214,18 @@ local function fit(segs, width, pad_hl, tabstop)
     local out, budget = {}, width - 1
     for _, seg in ipairs(expanded) do
         local text = seg[1]
-        while text ~= "" and vim.fn.strdisplaywidth(text) > budget do
-            text = vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1)
+        if vim.fn.strdisplaywidth(text) > budget then
+            -- Avoid trimming a long line one character at a time on resize.
+            local lo, hi = 0, vim.fn.strchars(text)
+            while lo < hi do
+                local mid = math.ceil((lo + hi) / 2)
+                if vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, mid)) <= budget then
+                    lo = mid
+                else
+                    hi = mid - 1
+                end
+            end
+            text = vim.fn.strcharpart(text, 0, lo)
         end
         if text ~= "" then
             out[#out + 1] = { text, seg[2] }
@@ -242,19 +251,6 @@ local function pane_row(old_lnum, segs, width, pad_hl, tabstop)
     return vim.list_extend(row, fit(segs, width - NUM_W - 2, pad_hl, tabstop))
 end
 
--- Where the pane starts (window column) and how many cells it gets, from a
--- window showing the buffer: the buffer keeps the left half.
-local function pane_geometry(bufnr)
-    local win = vim.fn.bufwinid(bufnr)
-    if win == -1 then
-        win = vim.api.nvim_get_current_win()
-    end
-    local info = vim.fn.getwininfo(win)[1]
-    local text = info.width - info.textoff
-    local left = math.floor(text / 2)
-    return left, text - left
-end
-
 -- Deleted lines render as virtual lines above their anchor (or below the
 -- last line) when `state.show_deleted` is on; either way the anchor becomes
 -- a navigation stop with a "▁" sign unless it already carries a bright mark.
@@ -263,12 +259,11 @@ end
 local function mark_deletions(bufnr, result, last, marked)
     local buf = state.bufs[bufnr]
     local anchors = deletion_anchors(result.aligned_lines, last)
-    local tabstop = vim.bo[bufnr].tabstop
-    local left, right = pane_geometry(bufnr)
     -- anchor -> { {old line (0-based), virtual line}, ... }
     local groups = {}
     local function add(anchor, old, changes)
-        if not state.show_deleted and not state.split then
+        if state.split or not state.show_deleted then
+            -- A navigation stop needs no virtual text or Tree-sitter parse.
             local stop = math.min(last, anchor)
             if not marked[stop] then
                 marked[stop] = true
@@ -277,11 +272,7 @@ local function mark_deletions(bufnr, result, last, marked)
             return
         end
         local text, caps = buf.base_lines[old + 1], base_captures(bufnr)[old + 1]
-        local virt = deleted_segments(text, changes, state.split and "Normal" or nil, caps)
-        if state.split then
-            local row = { { string.rep(" ", left), "Normal" } }
-            virt = vim.list_extend(row, pane_row(old + 1, virt, right, "Normal", tabstop))
-        end
+        local virt = deleted_segments(text, changes, nil, caps)
         groups[anchor] = groups[anchor] or {}
         table.insert(groups[anchor], { old, virt })
     end
@@ -307,14 +298,12 @@ local function mark_deletions(bufnr, result, last, marked)
         end)
         local above = anchor <= last
         local stop = above and anchor or last
-        if state.show_deleted or state.split then
-            vim.api.nvim_buf_set_extmark(bufnr, ns, stop - 1, 0, {
-                virt_lines = vim.tbl_map(function(item)
-                    return item[2]
-                end, items),
-                virt_lines_above = above,
-            })
-        end
+        vim.api.nvim_buf_set_extmark(bufnr, ns, stop - 1, 0, {
+            virt_lines = vim.tbl_map(function(item)
+                return item[2]
+            end, items),
+            virt_lines_above = above,
+        })
         if not marked[stop] then
             marked[stop] = true
             mark_sign(bufnr, stop, "▁", "GitSignsDelete", 6)
@@ -322,17 +311,38 @@ local function mark_deletions(bufnr, result, last, marked)
     end
 end
 
--- The base file as a pane to the right of every buffer line, drawn over
--- the window from a fixed column: the aligned base line in syntax colours
--- with the removed tokens emphasised, or blank space.
-local function mark_pane(bufnr, result, last)
+-- Difftastic can omit aligned_lines for semantic "unchanged" (including
+-- reflows). Match lines within each textual hunk, realigning after it. Rows
+-- left only on the base side are virtual, never semantic navigation stops.
+local function text_alignment(hunks, last)
+    local old_of, old, new = {}, 1, 1
+    for _, h in ipairs(hunks or {}) do
+        local first = h[3] + (h[4] == 0 and 1 or 0)
+        for i = new, first + math.min(h[2], h[4]) - 1 do
+            old_of[i] = old + i - new
+        end
+        old = h[1] + math.max(h[2], 1)
+        new = first + h[4]
+    end
+    for i = new, last do
+        old_of[i] = old + i - new
+    end
+    return old_of
+end
+
+-- Keep syntax and alignment independent of window width. Only the fitted
+-- virtual text and padding of old-only rows depend on the particular split.
+local function layout(bufnr, result, last, hunks)
     local buf = state.bufs[bufnr]
     local old_of, changes = {}, {}
-    for _, pair in ipairs(result.aligned_lines or {}) do
-        local lhs, rhs = pair[1], pair[2]
-        if present(lhs) and present(rhs) then
-            old_of[rhs + 1] = lhs + 1
+    if present(result.aligned_lines) and #result.aligned_lines > 0 then
+        for _, pair in ipairs(result.aligned_lines) do
+            if present(pair[1]) and present(pair[2]) then
+                old_of[pair[2] + 1] = pair[1] + 1
+            end
         end
+    else
+        old_of = text_alignment(hunks, last)
     end
     for _, chunk in ipairs(result.chunks or {}) do
         for _, pair in ipairs(chunk) do
@@ -341,19 +351,80 @@ local function mark_pane(bufnr, result, last)
             end
         end
     end
-    local left, right = pane_geometry(bufnr)
-    local tabstop = vim.bo[bufnr].tabstop
-    local captures = base_captures(bufnr)
-    for lnum = 1, last do
-        local old = result.identical and lnum or old_of[lnum]
-        local text = old and buf.base_lines[old]
-        local segs = text and deleted_segments(text, changes[old] or {}, "Normal", captures[old]) or {}
-        vim.api.nvim_buf_set_extmark(bufnr, ns, lnum - 1, 0, {
-            virt_text = pane_row(text and old or nil, segs, right, "Normal", tabstop),
+    local rows, captures = {}, base_captures(bufnr)
+    for i, text in ipairs(buf.base_lines) do
+        rows[i] = deleted_segments(text, changes[i] or {}, "Normal", captures[i])
+    end
+    return { rows = rows, old_of = old_of, last = last }
+end
+
+-- Window-scoped namespaces work for both virt_text and virt_lines (which
+-- must participate in Neovim's layout, not just an ephemeral redraw).
+local free_namespaces = {}
+local function clear_pane(saved)
+    if saved.ns then
+        if vim.api.nvim_buf_is_valid(saved.buf) then
+            vim.api.nvim_buf_clear_namespace(saved.buf, saved.ns, 0, -1)
+        end
+        free_namespaces[#free_namespaces + 1] = saved.ns
+        saved.ns, saved.layout = nil, nil
+    end
+end
+
+local function draw_pane(win, saved)
+    local buf = state.bufs[saved.buf]
+    local pane = buf and buf.layout
+    if not pane or buf.tick ~= vim.api.nvim_buf_get_changedtick(saved.buf) then
+        clear_pane(saved)
+        return
+    end
+    local info = vim.fn.getwininfo(win)[1]
+    local width = info.width - info.textoff
+    if saved.layout == pane and saved.width == width then
+        return
+    end
+    clear_pane(saved)
+    local left = math.floor(width / 2)
+    local right = width - left
+    if right <= NUM_W + 2 then
+        return
+    end
+    local id = table.remove(free_namespaces) or vim.api.nvim_create_namespace("")
+    vim.api.nvim__ns_set(id, { wins = { win } })
+    saved.ns, saved.layout, saved.width = id, pane, width
+    local tabstop = vim.bo[saved.buf].tabstop
+    local function row(old)
+        local segs = old and pane.rows[old]
+        return pane_row(segs and old or nil, segs or {}, right, "Normal", tabstop)
+    end
+    local previous = 0
+    local function fill_gap(next_old, anchor, above)
+        if next_old <= previous + 1 then
+            return
+        end
+        local lines = {}
+        for i = previous + 1, next_old - 1 do
+            local padding = { { string.rep(" ", left), "Normal" } }
+            lines[#lines + 1] = vim.list_extend(padding, row(i))
+        end
+        vim.api.nvim_buf_set_extmark(saved.buf, id, anchor - 1, 0, {
+            virt_lines = lines,
+            virt_lines_above = above,
+        })
+    end
+    for lnum = 1, pane.last do
+        local old = pane.old_of[lnum]
+        if old and pane.rows[old] then
+            fill_gap(old, lnum, true)
+            previous = math.max(previous, old)
+        end
+        vim.api.nvim_buf_set_extmark(saved.buf, id, lnum - 1, 0, {
+            virt_text = row(old),
             virt_text_win_col = left,
             right_gravity = false,
         })
     end
+    fill_gap(#pane.rows + 1, pane.last, false)
 end
 
 --- Consecutive marked lines form one hunk, like gitsigns.
@@ -376,14 +447,17 @@ local function apply(bufnr, result)
     vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
     local marked = {} -- set of buffer lines that got a sign
     local last = vim.api.nvim_buf_line_count(bufnr)
-    local textual = result.identical and {} or text_changed_lines(bufnr)
-
+    local hunks
     if result.status == "created" or state.bufs[bufnr].base_missing then
         for lnum = 1, last do
             mark_line(bufnr, lnum, "Add")
             marked[lnum] = true
         end
     else
+        local textual = {}
+        if not result.identical then
+            textual, hunks = text_changed_lines(bufnr)
+        end
         for _, chunk in ipairs(result.chunks or {}) do
             for _, pair in ipairs(chunk) do
                 local rhs = pair.rhs
@@ -406,8 +480,14 @@ local function apply(bufnr, result)
             end
         end
     end
+    local buf = state.bufs[bufnr]
+    buf.layout = state.split and layout(bufnr, result, last, hunks) or nil
     if state.split then
-        mark_pane(bufnr, result, last)
+        for win, saved in pairs(state.wrap) do
+            if saved.buf == bufnr and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+                draw_pane(win, saved)
+            end
+        end
     end
     -- difft emits chunks in its own order; navigation wants buffer order.
     local lines = vim.tbl_keys(marked)
@@ -595,6 +675,11 @@ local function detach(bufnr)
         return
     end
     cancel(buf)
+    for _, saved in pairs(state.wrap) do
+        if saved.buf == bufnr then
+            clear_pane(saved)
+        end
+    end
     buf.timer:close()
     if buf.base_file then
         vim.fn.delete(vim.fs.dirname(buf.base_file), "rf")
@@ -665,6 +750,7 @@ local function sync_wrap(win)
     local buf = vim.api.nvim_win_get_buf(win)
     local saved = state.wrap[win]
     if saved and saved.buf ~= buf then
+        clear_pane(saved)
         state.wrap[win], saved = nil, nil
     end
     if state.split and state.bufs[buf] then
@@ -672,7 +758,9 @@ local function sync_wrap(win)
             state.wrap[win] = { buf = buf, wrap = vim.wo[win][0].wrap }
             vim.wo[win][0].wrap = false
         end
+        draw_pane(win, state.wrap[win])
     elseif saved then
+        clear_pane(saved)
         vim.wo[win][0].wrap = saved.wrap
         state.wrap[win] = nil
     end
@@ -745,16 +833,35 @@ function M.enable(base, source, worktree)
                     if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == ev.buf then
                         vim.wo[win][0].wrap = saved.wrap
                     end
+                    clear_pane(saved)
                     state.wrap[win] = nil
                 end
             end
         end,
     })
-    vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    vim.api.nvim_create_autocmd("WinClosed", {
+        group = group,
+        callback = function(ev)
+            local win = tonumber(ev.match)
+            if state.wrap[win] then
+                clear_pane(state.wrap[win])
+                state.wrap[win] = nil
+            end
+        end,
+    })
+    vim.api.nvim_create_autocmd({ "WinNew", "WinResized", "VimResized" }, {
         group = group,
         callback = function()
             if state.split then
-                resize_timer:start(RESIZE_MS, 0, vim.schedule_wrap(repaint_all))
+                resize_timer:start(
+                    RESIZE_MS,
+                    0,
+                    vim.schedule_wrap(function()
+                        if state.split then
+                            refresh_tab()
+                        end
+                    end)
+                )
             end
         end,
     })
