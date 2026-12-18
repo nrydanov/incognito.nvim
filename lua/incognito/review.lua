@@ -1293,9 +1293,8 @@ function M.set_head()
         format = "text",
         items = items,
         confirm = function(picker, item)
-            local typed = vim.trim(picker:filter().search)
+            local rev = item and item.rev or vim.trim(picker.input:get())
             picker:close()
-            local rev = item and item.rev or typed
             if rev == "" then
                 return
             end
@@ -1354,9 +1353,8 @@ function M.set_base()
         title = "Incognito: review base",
         win = { input = { keys = { ["<c-a>"] = false, ["<c-x>"] = false } } },
         confirm = function(picker, item)
-            local typed = vim.trim(picker:filter().search)
+            local rev = item and (item.branch or item.commit) or vim.trim(picker.input:get())
             picker:close()
-            local rev = item and (item.branch or item.commit) or typed
             if rev == "" then
                 return
             end
