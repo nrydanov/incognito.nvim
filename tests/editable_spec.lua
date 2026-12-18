@@ -1040,34 +1040,25 @@ function M.test_head_picker_formats_search_and_cancel()
     local dir = fixture()
     local mode = enter_first(dir)
     h.write(mode.worktree, "a.lua", "keep until actual selection\n")
-    local previous, captured = Snacks
-    Snacks = { picker = {
-        pick = function(opts)
-            captured = opts
-        end,
-    } }
-    mr.set_head()
-    Snacks = previous
+    local function head_picker()
+        mr.set_head()
+        return assert(Snacks.picker.get({ source = "incognito_head" })[1])
+    end
+    local head = head_picker()
     assert(vim.tbl_contains(
         vim.tbl_map(function(i)
             return i.rev
-        end, captured.items),
+        end, head.opts.items),
         mode.range.R
     ))
-    -- Cancel/empty confirm must not mutate state.
-    captured.confirm({
-        filter = function()
-            return { search = "" }
-        end,
-        close = function() end,
-    }, nil)
+    local original = mode.range.R
+    head.input:set("   ")
+    head.opts.confirm(head, nil)
+    h.assert_eq(mode.range.R, original)
     h.assert_eq(data(mode.worktree, "a.lua"), "keep until actual selection")
-    captured.confirm({
-        filter = function()
-            return { search = "HEAD~1" }
-        end,
-        close = function() end,
-    }, nil)
+    head = head_picker()
+    head.input:set("HEAD~1")
+    head.opts.confirm(head, nil)
     h.assert_eq(mr._commit_mode().range.R, git({ "rev-parse", "HEAD~1" }, dir))
     -- Assert rendered text, not just items: the file formatter leaves text-only rows blank.
     local function wait_for_visible_item(picker)
@@ -1093,6 +1084,24 @@ function M.test_head_picker_formats_search_and_cancel()
     assert(picker)
     wait_for_visible_item(picker)
     picker:close()
+    mr.off()
+end
+
+function M.test_base_picker_reads_typed_revision_unless_a_branch_is_selected()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    mr.set_base()
+    local picker = assert(Snacks.picker.get({ source = "git_branches" })[1])
+    picker.input:set(" HEAD~1 ")
+    picker.opts.confirm(picker, nil)
+    h.assert_eq(mode.range.target, "HEAD~1")
+    h.assert_eq(mode.range.L, git({ "rev-parse", "HEAD~1" }, dir))
+
+    mr.set_base()
+    picker = assert(Snacks.picker.get({ source = "git_branches" })[1])
+    picker.input:set("mai")
+    picker.opts.confirm(picker, { branch = "main" })
+    h.assert_eq(mode.range.target, "main")
     mr.off()
 end
 
