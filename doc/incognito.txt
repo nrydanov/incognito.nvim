@@ -101,6 +101,8 @@ the range or changing its base does not switch N or modify Review edits.
 Commit files/preview compare first-parent(N) -> N+disk edits, including new
 non-ignored files without staging; root commits use an empty tree. Structural
 signs use current buffer text, including unsaved edits; Git previews use disk.
+Git-detected renames show both paths. Previews compare against the old path;
+opening a file and marking it reviewed use the new path.
 Range is a separate clean L -> R view, not an accumulation of experiments.
 Outside commit mode the old view is Source+edits, not a clean R snapshot.
 Tip opens the real possibly-dirty Source file: edits there change Source.
