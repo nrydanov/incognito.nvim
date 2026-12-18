@@ -86,6 +86,92 @@ function M.test_commit_reviewed_handles_renames_and_deletions()
     h.assert_eq(review._commit_reviewed(dir, sha, marks), true)
 end
 
+local function files_picker(base)
+    local previous, picker = Snacks
+    Snacks = { picker = {
+        pick = function(opts)
+            picker = opts
+        end,
+    } }
+    local ok, err = pcall(review.files, base)
+    Snacks = previous
+    assert(ok, err)
+    local function toggle()
+        picker.actions.toggle_reviewed({
+            selected = function()
+                return picker.items
+            end,
+            list = { update = function() end },
+        })
+    end
+    return picker.items, toggle
+end
+
+function M.test_review_file_and_directory_replacements()
+    review.off()
+    for _, pair in ipairs({ { "a", "a/b.lua" }, { "a/b.lua", "a" } }) do
+        local old, new = pair[1], pair[2]
+        local dir = vim.fn.resolve(h.repo({ [old] = "old\n" }))
+        local base = assert(review.git({ "rev-parse", "HEAD" }, dir))
+        assert(review.git({ "rm", old }, dir))
+        h.commit(dir, { [new] = "new\n" })
+        vim.cmd("edit! " .. vim.fn.fnameescape(dir .. "/" .. new))
+        local head = assert(review.git({ "rev-parse", "HEAD" }, dir))
+        local items, toggle = files_picker(base)
+        h.assert_eq(#items, 2)
+        toggle()
+        local marks = review.load_state(dir)[base] or {}
+        assert(review._commit_reviewed(dir, head, marks), "both the deletion and the addition are reviewed")
+        toggle()
+        h.assert_eq(review.load_state(dir)[base], nil, "both marks can be removed")
+    end
+end
+
+function M.test_deleted_file_picker_mark_can_be_removed_and_detects_recreation()
+    review.off()
+    local dir = open_repo()
+    local base = assert(review.git({ "rev-parse", "HEAD" }, dir))
+    assert(review.git({ "rm", "a.lua" }, dir))
+    h.commit(dir, {})
+    local head = assert(review.git({ "rev-parse", "HEAD" }, dir))
+    local items, toggle = files_picker(base)
+    local item = items[1]
+    h.assert_eq(item.status, " D")
+    local function symbol()
+        return review._reviewed_status(dir, base, { item.file })[item.file]
+    end
+    toggle()
+    h.assert_eq(symbol(), "✓")
+    assert(review._commit_reviewed(dir, head, review.load_state(dir)[base]))
+    toggle()
+    h.assert_eq(symbol(), " ")
+    toggle()
+    h.write(dir, item.file, "restored\n")
+    h.assert_eq(symbol(), "~")
+    assert(vim.uv.fs_unlink(dir .. "/a.lua"))
+    assert(vim.uv.fs_symlink("missing-target", dir .. "/a.lua"))
+    h.assert_eq(symbol(), "?", "a dangling link is not a deletion")
+    vim.cmd("bwipeout!")
+end
+
+function M.test_merge_review_only_requires_files_changed_against_first_parent()
+    local dir = vim.fn.resolve(h.repo({ ["base.lua"] = "base\n" }))
+    assert(review.git({ "checkout", "-qb", "topic" }, dir))
+    h.commit(dir, { ["topic.lua"] = "topic\n" })
+    assert(review.git({ "checkout", "-qb", "target", "HEAD~1" }, dir))
+    h.commit(dir, { ["target.lua"] = "target\n" })
+    assert(
+        review.git({ "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "-qm", "merge", "topic" }, dir)
+    )
+    local sha = assert(review.git({ "rev-parse", "HEAD" }, dir))
+    local _, files = review._changed_items(review._commit_base(dir, sha), dir)
+    h.assert_eq(files, { "topic.lua" })
+    local blob = assert(review.git({ "rev-parse", "HEAD:topic.lua" }, dir))
+    local marks = { ["topic.lua"] = { head = sha, blob = blob } }
+    h.assert_eq(review._commit_reviewed(dir, sha, marks), true, "target.lua is not part of this review")
+    h.assert_eq(review._commit_reviewed(dir, sha, {}), false)
+end
+
 function M.test_commit_reviewed_empty_commit_is_unmarked()
     local dir = vim.fn.resolve(h.repo({ ["a.lua"] = "a\n" }))
     h.commit(dir, {})
