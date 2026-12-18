@@ -39,6 +39,8 @@ Changes are shown against the merge-base with the target. Use `<leader>if` to
 browse changed files and `<leader>iv` to mark a file reviewed. For commit-by-commit
 review, open `<leader>ic`; choose another branch or revision with `<leader>ih`.
 
+To limit the files and range pickers to a list of paths, see `:help incognito-scope`.
+
 ### Keys
 
 Set `vim.g.mapleader` before loading the plugin. Existing mappings are preserved.
