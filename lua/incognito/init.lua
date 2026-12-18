@@ -68,6 +68,11 @@ end
 function M.range()
     review().range()
 end
+--- Restrict files and range to exact repo-relative paths; nil clears the scope.
+---@param scope? {files: string[], name?: string}
+function M.scope(scope)
+    review().scope(scope)
+end
 function M.files(target)
     review().files(target)
 end
