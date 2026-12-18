@@ -18,6 +18,13 @@ target, so the changed lines of the MR are marked in normal buffers. In
 structural mode the marks come from difftastic (`difft --display=json`):
 lines that changed only in formatting are dimmed, deleted lines are shown as
 virtual lines, and a side-by-side pane shows the base version.
+The initial diff starts without a debounce delay for files in the current
+view. Other files are compared when shown. `difft.debounce_ms` applies to
+edits, not to opening a file or switching the base.
+
+Review signs and hunk navigation apply only to files in Source and its active
+Review. Other repositories and linked worktrees keep their own Gitsigns
+settings. Leaving review restores each participating buffer's previous base.
 
 Reviewed marks and the chosen target are stored in a JSON file in the git
 common directory.

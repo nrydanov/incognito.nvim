@@ -14,11 +14,19 @@ local function gitsigns_signs(bufnr)
     return #vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, {})
 end
 
+local function has_linehl(buf)
+    local ns = vim.api.nvim_create_namespace("gitsigns_signs_")
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+        if mark[4].line_hl_group then
+            return true
+        end
+    end
+    return false
+end
+
 --- Open `a.lua` from `dir` (modified in the working tree) and wait until
 --- gitsigns has attached and drawn.
 local function open_file(dir)
-    -- Wipe the previous repo's buffers first: gitsigns changes the base
-    -- asynchronously across every attached buffer.
     vim.cmd("silent! %bwipeout!")
     mr.off()
     vim.cmd("edit! " .. vim.fn.fnameescape(vim.fs.joinpath(dir, "a.lua")))
@@ -41,7 +49,7 @@ end
 --- Two commits: line 2 changed in HEAD, line 3 added in the working tree.
 --- Against HEAD~1 both are marked, against HEAD only the third line.
 local function open_two_commits()
-    local dir = h.repo({ ["a.lua"] = "local a = 1\nlocal b = 2\n" })
+    local dir = h.repo({ ["a.lua"] = "local a = 1\nlocal b = 2\n", ["late.lua"] = "local late = 0\n" })
     h.commit(dir, { ["a.lua"] = "local a = 1\nlocal b = 9\n" })
     h.write(dir, "a.lua", "local a = 1\nlocal b = 9\nlocal c = 3\n")
     return dir, open_file(dir)
@@ -57,7 +65,13 @@ function M.test_gm_keeps_gitsigns_signs_and_linehl()
     mr.on("HEAD")
     vim.wait(500)
 
-    h.assert_eq(gs_config.linehl, true)
+    h.assert_eq(gs_config.linehl, false, "global linehl unchanged")
+    assert(
+        vim.wait(2000, function()
+            return has_linehl(bufnr)
+        end, 30),
+        "review signs have line highlights"
+    )
     h.assert_eq(gs_config.signcolumn, true)
     h.assert_eq(gitsigns_signs(bufnr) > 0, true, "gitsigns still draws")
     h.assert_eq(sd.active(), false)
@@ -76,7 +90,7 @@ function M.test_gd_silences_gitsigns_and_draws_structdiff()
     )
 
     h.assert_eq(gs_config.linehl, false)
-    h.assert_eq(gs_config.signcolumn, false)
+    h.assert_eq(gs_config.signcolumn, true, "global signs unchanged")
     h.assert_eq(sd.active(), true)
     local signs = h.marks(bufnr)
     h.assert_eq(signs[7], "Change", "the real change is bright")
@@ -114,7 +128,13 @@ function M.test_on_after_structural_drops_structdiff_marks()
         "gitsigns signs should be back"
     )
 
-    h.assert_eq(gs_config.linehl, true)
+    h.assert_eq(gs_config.linehl, false, "global linehl unchanged")
+    assert(
+        vim.wait(2000, function()
+            return has_linehl(bufnr)
+        end, 30),
+        "review signs have line highlights"
+    )
     h.assert_eq(gs_config.signcolumn, true)
     h.assert_eq(sd.active(), false)
     h.assert_eq(h.marks(bufnr), {})
@@ -149,6 +169,74 @@ function M.test_bracket_g_follows_the_active_mode()
     vim.api.nvim_win_set_cursor(0, { 5, 0 })
     press("[g")
     h.assert_eq(vim.api.nvim_win_get_cursor(0)[1], 7, "structdiff: wraps to the real change")
+end
+
+function M.test_review_leaves_other_repositories_and_linked_worktrees_alone()
+    local dir, buf = open_two_commits()
+    local cache = require("gitsigns.cache").cache
+    local linked = vim.fn.tempname()
+    assert(mr.git({ "worktree", "add", "--quiet", "--detach", linked, "HEAD" }, dir))
+    local other = h.repo({ ["a.lua"] = BASE })
+    local foreign = {}
+    for _, root in ipairs({ other, linked }) do
+        h.write(root, "a.lua", REFLOWED)
+        vim.cmd("edit " .. vim.fn.fnameescape(root .. "/a.lua"))
+        local b = vim.api.nvim_get_current_buf()
+        assert(vim.wait(5000, function()
+            return cache[b] and gitsigns_signs(b) > 0
+        end, 30))
+        foreign[b] = cache[b].git_obj.revision or false
+    end
+    vim.api.nvim_set_current_buf(buf)
+    local function check_foreign()
+        for b, revision in pairs(foreign) do
+            h.assert_eq(cache[b].git_obj.revision or false, revision, "unrelated base unchanged")
+            assert(gitsigns_signs(b) > 0 and not has_linehl(b))
+            assert(not sd.active(b))
+            h.assert_eq(sd._generation(b), 0)
+            h.assert_eq(h.marks(b), {})
+        end
+    end
+    local previous = gs_config.base
+    mr.on("HEAD~1")
+    assert(vim.wait(3000, function()
+        return has_linehl(buf)
+    end, 30))
+    check_foreign()
+    mr.on_structural("HEAD~1")
+    h.wait_run(buf)
+    check_foreign()
+    vim.api.nvim_set_current_buf((next(foreign)))
+    assert(not sd.active(), "navigation falls back to Gitsigns outside the review")
+    mr.off()
+    check_foreign()
+    h.assert_eq(gs_config.base, previous)
+end
+
+function M.test_review_applies_to_late_attachments_and_restores_original_base()
+    local dir, buf = open_two_commits()
+    local cache = require("gitsigns.cache").cache
+    require("gitsigns").change_base("HEAD", false)
+    assert(vim.wait(3000, function()
+        return cache[buf].git_obj.revision == "HEAD" and cache[buf].hunks ~= nil
+    end, 30))
+    local sha = assert(mr.git({ "rev-parse", "HEAD~1" }, dir))
+    mr.on("HEAD~1")
+    vim.cmd("edit " .. vim.fn.fnameescape(h.write(dir, "late.lua", "local late = 1\n")))
+    local late = vim.api.nvim_get_current_buf()
+    assert(
+        vim.wait(5000, function()
+            return cache[late] and cache[late].git_obj.revision == sha and has_linehl(late)
+        end, 30),
+        "opened during the review"
+    )
+    mr.off()
+    assert(
+        vim.wait(3000, function()
+            return cache[buf].git_obj.revision == "HEAD" and cache[late].git_obj.revision == nil
+        end, 30),
+        "restore each buffer's base, not a global default"
+    )
 end
 
 function M.test_user_command_lists_subcommands()
