@@ -4,6 +4,7 @@ local M = {}
 ---@type table?
 local commit_mode = nil
 local workspace = require("incognito.workspace")
+local signs = require("incognito.signs")
 local ranges = {}
 local sources = {}
 
@@ -353,51 +354,53 @@ local function current_base(root, target)
     return merge_base(target, root), target
 end
 
--- Point gitsigns at the review base; returns the base and its name.
--- gitsigns changes the base of every attached buffer, so a buffer from
--- another repository makes it fail on a revision it does not have.
-local function gitsigns_error(err)
-    if err then
-        vim.notify("Incognito: gitsigns: " .. err, vim.log.levels.ERROR)
+-- Only Source and the active detached Review participate. Tip buffers use N
+-- instead of its parent, including when Gitsigns attaches after the switch.
+local function display(root, base, structural)
+    local sd = require("incognito.structdiff")
+    local source = commit_mode and commit_mode.root or root
+    local worktree = commit_mode and commit_mode.worktree
+    local tip = commit_mode and commit_mode.tip
+    if structural then
+        if not sd.enable(base, source, worktree) then
+            return false
+        end
+    else
+        sd.disable()
     end
+    for buf in pairs(tip or {}) do
+        if vim.api.nvim_buf_is_loaded(buf) then
+            tip[buf] = commit_mode.selected
+            sd.set_buf_base(buf, tip[buf])
+        else
+            tip[buf] = nil
+        end
+    end
+    signs.enable(source, worktree, base, structural, tip)
+    return true
 end
 
-local function change_base(target)
+local function start_review(target, structural)
     local root = review_root()
+    if commit_mode and root ~= commit_mode.worktree then
+        return vim.notify("Incognito: current buffer is outside the active review", vim.log.levels.WARN)
+    end
     target = target or resolve_target(root)
     local base, name = current_base(root, target)
-    if base then
+    if base and display(root, base, structural) then
         if not commit_mode then
             active_review = { root = root, target = target, base = base }
         end
-        require("gitsigns").change_base(base, true, gitsigns_error)
+        vim.notify("Incognito" .. (structural and " (structural)" or "") .. ": diffing against " .. name)
     end
-    return base, name
 end
 
 function M.on(target)
-    local base, name = change_base(target)
-    if base then
-        require("incognito.structdiff").disable()
-        local gs = require("gitsigns")
-        gs.toggle_signs(true)
-        gs.toggle_linehl(true)
-        vim.notify("Incognito: diffing against " .. name)
-    end
+    start_review(target, false)
 end
 
---- Same as `on`, but marks come from difftastic: lines that only changed
---- formatting stay clean. gitsigns keeps the base for stage/reset, its own
---- signs go quiet so the two don't disagree in the sign column.
 function M.on_structural(target)
-    local base, name = change_base(target)
-    if base then
-        local gs = require("gitsigns")
-        gs.toggle_linehl(false)
-        gs.toggle_signs(false)
-        require("incognito.structdiff").enable(base)
-        vim.notify("Incognito (structural): diffing against " .. name)
-    end
+    start_review(target, true)
 end
 
 local function mr_commits(root, range)
@@ -552,42 +555,9 @@ local function move_windows(from, to, keep)
     end
 end
 
--- Move gitsigns (for every buffer when `global`) and, if on, structdiff to
--- `base`; `done` runs once gitsigns is through.
-local function move_base(base, global, done)
-    require("gitsigns").change_base(base, global, function(err)
-        gitsigns_error(err)
-        if done then
-            vim.schedule(done)
-        end
-    end)
-    local sd = require("incognito.structdiff")
-    if sd.active() then
-        sd.enable(base)
-    end
-end
-
--- Diff one buffer against `base` in gitsigns and structdiff. gitsigns
--- ignores a buffer it has not attached to yet, and has no public way to
--- tell, so its cache is asked; returns whether it took the base.
 local function set_buf_base(bufnr, base)
     require("incognito.structdiff").set_buf_base(bufnr, base)
-    local ok, cache = pcall(require, "gitsigns.cache")
-    if not (ok and cache.cache[bufnr]) then
-        return false
-    end
-    vim.api.nvim_buf_call(bufnr, function()
-        require("gitsigns").change_base(base, false, gitsigns_error)
-    end)
-    return true
-end
-
--- A checkout buffer next to a commit shows what changed after the commit.
--- Until gitsigns attaches, the GitSignsUpdate autocmd retries.
-local function apply_tip_base(bufnr)
-    local mode = assert(commit_mode)
-    local sha = mode.selected
-    mode.tip[bufnr] = set_buf_base(bufnr, sha) and sha or false
+    signs.set_buf_base(bufnr, base)
 end
 
 local function discard_buffers(path)
@@ -718,16 +688,7 @@ local function show_commit(index, range, selected, entering)
     mode.base = base
     mode.generation = (mode.generation or 0) + 1
     move_windows(mode.worktree, mode.worktree)
-    local generation = mode.generation
-    move_base(mode.base, true, function()
-        if commit_mode == mode and mode.generation == generation then
-            for bufnr in pairs(mode.tip) do
-                if vim.api.nvim_buf_is_valid(bufnr) then
-                    apply_tip_base(bufnr)
-                end
-            end
-        end
-    end)
+    display(mode.root, mode.base, require("incognito.structdiff").enabled())
     move_windows(mode.root, mode.worktree, mode.tip)
     vim.notify(
         ("Incognito: %s/%d %s %s; Review %s; ignored artifacts retained"):format(
@@ -810,21 +771,6 @@ local function enter_commit_mode(root, commits, index, range)
             vim.log.levels.WARN
         )
     end
-    local mode = commit_mode
-    local group = vim.api.nvim_create_augroup("incognito", { clear = true })
-    vim.api.nvim_create_autocmd("User", {
-        group = group,
-        pattern = "GitSignsUpdate",
-        callback = function(ev)
-            local b = ev.data and ev.data.buffer
-            if commit_mode == mode and b and mode.tip[b] == false then
-                apply_tip_base(b)
-            end
-        end,
-    })
-    if not require("incognito.structdiff").active() then
-        require("gitsigns").toggle_linehl(true)
-    end
     save_range(root, range)
     return true
 end
@@ -832,7 +778,6 @@ end
 local function leave_commit_mode()
     local mode = assert(commit_mode)
     commit_mode = nil
-    vim.api.nvim_clear_autocmds({ group = "incognito" })
     -- Keep modified buffers accessible and avoid nohidden errors; no autosave.
     local keep = {}
     for _, b in ipairs(buffers_in(mode.worktree)) do
@@ -952,7 +897,8 @@ function M.toggle_tip()
     local commit = mode.current
     local where
     if to_tip then
-        apply_tip_base(target)
+        mode.tip[target] = mode.selected
+        set_buf_base(target, mode.selected)
         where = "working tree"
         if not git({ "merge-base", "--is-ancestor", commit.sha, "HEAD" }, mode.root) then
             vim.notify(
@@ -1253,7 +1199,7 @@ local function use_base(root, rev)
             vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
         end
     end
-    if require("incognito.structdiff").active() then
+    if require("incognito.structdiff").enabled() then
         M.on_structural(rev)
     else
         M.on(rev)
@@ -1447,10 +1393,7 @@ function M.off()
         leave_commit_mode()
     end
     require("incognito.structdiff").disable()
-    local gs = require("gitsigns")
-    gs.change_base(nil, true, gitsigns_error)
-    gs.toggle_linehl(false)
-    gs.toggle_signs(true)
+    signs.disable()
     vim.notify("Incognito: off")
 end
 
@@ -1505,7 +1448,7 @@ function M.since_review(target)
         return vim.notify("Incognito: " .. (file or "buffer") .. " was never reviewed", vim.log.levels.WARN)
     end
 
-    move_base(sha, false)
+    set_buf_base(vim.api.nvim_get_current_buf(), sha)
     vim.notify("Incognito: showing changes since your review")
 end
 
@@ -1627,7 +1570,7 @@ function M.files(target)
 
     -- In structural mode the list and the preview follow difft: files that
     -- only changed formatting are kept, but dimmed, so nothing disappears.
-    local structural = require("incognito.structdiff").active()
+    local structural = require("incognito.structdiff").includes(root)
     local semantic = {}
     local empty_blob
 

@@ -1,6 +1,6 @@
 -- Structural diff signs driven by difftastic's JSON output.
 --
--- While active, every buffer under the repo is diffed against `<base>:<path>`
+-- While active, visible files in the review are diffed against `<base>:<path>`
 -- with `difft --display=json`. Only lines with a *semantic* change get a sign,
 -- a line highlight and an inline highlight on the changed tokens; pure
 -- reformatting (reflows, indentation) produces no marks at all.
@@ -17,9 +17,9 @@ M.config = { difft_cmd = "difft", debounce_ms = 300 }
 -- state.base: commit to diff against
 -- state.show_deleted: render deleted base lines as virtual lines
 -- state.split: render the base file as a pane to the right of every line
--- state.bufs[bufnr] = { base, hunks, base_file, base_text, base_lines, captures, timer, run_id, generation, result }
--- (`base` overrides state.base for that buffer)
-local state = { base = nil, show_deleted = false, split = false, wrap = {}, roots = {}, bufs = {} }
+-- state.bufs[bufnr] = { hunks, base_file, base_text, base_lines, captures, timer, request, generation, result }
+-- state.overrides[bufnr] is the local base for Tip / since, even before display.
+local state = { base = nil, show_deleted = false, split = false, wrap = {}, bufs = {} }
 local resize_timer = vim.uv.new_timer()
 local RESIZE_MS = 100
 
@@ -33,14 +33,6 @@ vim.api.nvim_set_hl(0, "StructDiffAddInline", { link = "DiffAdd", default = true
 vim.api.nvim_set_hl(0, "StructDiffChangeInline", { link = "DiffAdd", default = true })
 vim.api.nvim_set_hl(0, "StructDiffDeleteInline", { link = "DiffDelete", default = true })
 
-local function git(args, cwd)
-    local res = vim.system(vim.list_extend({ "git", "--no-pager" }, args), { cwd = cwd, text = true }):wait()
-    if res.code ~= 0 then
-        return nil
-    end
-    return res.stdout
-end
-
 -- difft picks the parser by file name, so temp copies keep the real basename.
 local function temp_copy(name, lines)
     local dir = vim.fn.tempname()
@@ -48,64 +40,6 @@ local function temp_copy(name, lines)
     local path = vim.fs.joinpath(dir, vim.fs.basename(name))
     vim.fn.writefile(lines, path)
     return path
-end
-
--- Old path of `rel` if git sees it as renamed between the base and the
--- working tree (needs the new path to be tracked, which an MR commit is).
-local function rename_source(rel, dir, base)
-    local out = git({ "diff", "--name-status", "-M", "-z", "--diff-filter=R", base }, dir)
-    local fields = vim.split(out or "", "\0", { trimempty = true })
-    for i = 1, #fields - 2, 3 do
-        if fields[i + 2] == rel then
-            return fields[i + 1]
-        end
-    end
-    return nil
-end
-
--- Whether `base` is a commit of the repository at `root`, cached per
--- repository and revision. A buffer from another repository has no base to diff against;
--- treating it as a new file would mark every line as added.
-local function base_in_repo(root, base)
-    if state.roots[root .. ":" .. base] == nil then
-        state.roots[root .. ":" .. base] = git({ "cat-file", "-e", base .. "^{tree}" }, root) ~= nil
-        if not state.roots[root .. ":" .. base] then
-            vim.notify("Incognito: " .. root .. " has no tree " .. base .. ", skipped", vim.log.levels.WARN)
-        end
-    end
-    return state.roots[root .. ":" .. base]
-end
-
--- Content of the file at its base, written once per buffer and cached.
-local function base_file(bufnr)
-    local buf = state.bufs[bufnr]
-    if buf.base_file then
-        return buf.base_file
-    end
-    local name = vim.api.nvim_buf_get_name(bufnr)
-    local dir = vim.fs.dirname(name)
-    -- `.git` is a directory in a clone and a file in a worktree; both match.
-    local root = vim.fs.root(name, ".git")
-    local base = buf.base or state.base
-    if not root or not base_in_repo(root, base) then
-        return nil
-    end
-    local rel = vim.fs.relpath(root, name)
-    local content = rel and git({ "show", base .. ":" .. rel }, dir)
-    if rel and not content then
-        -- Not at this path in the base: maybe it was renamed since.
-        local old = rename_source(rel, dir, base)
-        content = old and git({ "show", base .. ":" .. old }, dir)
-    end
-    buf.base_missing = content == nil
-    buf.base_text = content or ""
-    local lines = vim.split(buf.base_text, "\n")
-    if lines[#lines] == "" then
-        lines[#lines] = nil
-    end
-    buf.base_lines = lines
-    buf.base_file = temp_copy(name, lines)
-    return buf.base_file
 end
 
 -- Side by side the line tint goes: the tokens alone carry the difference.
@@ -334,6 +268,14 @@ local function mark_deletions(bufnr, result, last, marked)
     -- anchor -> { {old line (0-based), virtual line}, ... }
     local groups = {}
     local function add(anchor, old, changes)
+        if not state.show_deleted and not state.split then
+            local stop = math.min(last, anchor)
+            if not marked[stop] then
+                marked[stop] = true
+                mark_sign(bufnr, stop, "▁", "GitSignsDelete", 6)
+            end
+            return
+        end
         local text, caps = buf.base_lines[old + 1], base_captures(bufnr)[old + 1]
         local virt = deleted_segments(text, changes, state.split and "Normal" or nil, caps)
         if state.split then
@@ -403,7 +345,7 @@ local function mark_pane(bufnr, result, last)
     local tabstop = vim.bo[bufnr].tabstop
     local captures = base_captures(bufnr)
     for lnum = 1, last do
-        local old = old_of[lnum]
+        local old = result.identical and lnum or old_of[lnum]
         local text = old and buf.base_lines[old]
         local segs = text and deleted_segments(text, changes[old] or {}, "Normal", captures[old]) or {}
         vim.api.nvim_buf_set_extmark(bufnr, ns, lnum - 1, 0, {
@@ -434,7 +376,7 @@ local function apply(bufnr, result)
     vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
     local marked = {} -- set of buffer lines that got a sign
     local last = vim.api.nvim_buf_line_count(bufnr)
-    local textual = text_changed_lines(bufnr)
+    local textual = result.identical and {} or text_changed_lines(bufnr)
 
     if result.status == "created" or state.bufs[bufnr].base_missing then
         for lnum = 1, last do
@@ -474,52 +416,177 @@ local function apply(bufnr, result)
     state.bufs[bufnr].generation = (state.bufs[bufnr].generation or 0) + 1
 end
 
-local function run(bufnr)
-    if not (state.base and vim.api.nvim_buf_is_valid(bufnr) and state.bufs[bufnr]) then
-        return
+-- One request owns the timer and each child in the Git -> difft chain. A
+-- queued completion can outlive both the process and the buffer's old base.
+local function cancel(buf)
+    buf.timer:stop()
+    local proc = buf.request and buf.request.proc
+    buf.request = nil
+    if proc and not proc:is_closing() then
+        if proc.close then
+            proc:close() -- Neovim 0.13+
+        else
+            proc:kill("sigterm")
+        end
     end
-    local old = base_file(bufnr)
-    if not old then
-        return
-    end
-    local new = temp_copy(vim.api.nvim_buf_get_name(bufnr), file_lines(bufnr))
-    -- Runs may overlap; only the latest one is allowed to paint.
-    local buf = state.bufs[bufnr]
-    buf.run_id = (buf.run_id or 0) + 1
-    local run_id = buf.run_id
+end
 
-    vim.system(
-        { M.config.difft_cmd, "--display=json", "--color=never", old, new },
-        { text = true, env = { DFT_UNSTABLE = "yes" } },
+local function current(req)
+    local buf = state.bufs[req.bufnr]
+    return buf
+        and buf.request == req
+        and vim.api.nvim_buf_is_loaded(req.bufnr)
+        and vim.api.nvim_buf_get_changedtick(req.bufnr) == req.tick
+end
+
+local function launch(req, cmd, opts, done)
+    local ok, proc = pcall(
+        vim.system,
+        cmd,
+        opts,
         vim.schedule_wrap(function(res)
-            vim.fn.delete(vim.fs.dirname(new), "rf")
-            local ok, decoded = pcall(vim.json.decode, res.stdout or "")
-            if not ok or type(decoded) ~= "table" then
-                return vim.notify("structdiff: difft failed: " .. vim.trim(res.stderr or ""), vim.log.levels.WARN)
+            req.proc = nil
+            if req.temp then
+                vim.fn.delete(vim.fs.dirname(req.temp), "rf")
             end
-            local cur = state.bufs[bufnr]
-            if cur and cur.run_id == run_id and vim.api.nvim_buf_is_valid(bufnr) then
-                cur.result = decoded -- kept so display toggles can repaint without difft
-                apply(bufnr, decoded)
+            if current(req) then
+                done(res)
             end
         end)
     )
+    if ok then
+        req.proc = proc
+    else
+        if req.temp then
+            vim.fn.delete(vim.fs.dirname(req.temp), "rf")
+        end
+        state.bufs[req.bufnr].request = nil
+        vim.notify("structdiff: " .. tostring(proc), vim.log.levels.WARN)
+    end
+end
+
+local function compare(req, buf)
+    local function paint(result)
+        buf.request, buf.result, buf.tick = nil, result, req.tick
+        apply(req.bufnr, result)
+    end
+    if buf.base_missing then
+        return paint({ status = "created" })
+    end
+    local lines = file_lines(req.bufnr)
+    if vim.deep_equal(lines, buf.base_lines) then
+        return paint({ status = "unchanged", identical = true })
+    end
+    buf.base_file = buf.base_file or temp_copy(buf.name, buf.base_lines)
+    req.temp = temp_copy(buf.name, lines)
+    launch(
+        req,
+        { M.config.difft_cmd, "--display=json", "--color=never", buf.base_file, req.temp },
+        { text = true, env = { DFT_UNSTABLE = "yes" } },
+        function(res)
+            local ok, decoded = pcall(vim.json.decode, res.stdout or "")
+            if res.code ~= 0 or not ok or type(decoded) ~= "table" then
+                buf.request = nil
+                return vim.notify("structdiff: difft failed: " .. vim.trim(res.stderr or ""), vim.log.levels.WARN)
+            end
+            paint(decoded)
+        end
+    )
+end
+
+local function run(req, buf)
+    if not current(req) then
+        return
+    end
+    if buf.base_lines then
+        return compare(req, buf)
+    end
+    local base = state.overrides[req.bufnr] or state.base
+    local rel = vim.fs.relpath(buf.root, buf.name)
+    local function fail(res)
+        buf.request = nil
+        vim.notify("structdiff: " .. vim.trim(res.stderr or "cannot read base"), vim.log.levels.WARN)
+    end
+    local function ready(content)
+        buf.base_missing = content == nil
+        buf.base_text = content or ""
+        buf.base_lines = vim.split(buf.base_text, "\n")
+        if buf.base_lines[#buf.base_lines] == "" then
+            table.remove(buf.base_lines)
+        end
+        compare(req, buf)
+    end
+    local function read(path, fallback)
+        launch(
+            req,
+            { "git", "--no-pager", "cat-file", "blob", base .. ":" .. path },
+            { cwd = buf.root, text = true },
+            function(res)
+                if res.code == 0 then
+                    ready(res.stdout)
+                else
+                    fallback(res)
+                end
+            end
+        )
+    end
+    -- Normal files need one non-blocking Git read. Only look for renames if
+    -- that path was absent; an invalid base must never mark a whole file new.
+    read(rel, function()
+        launch(
+            req,
+            { "git", "--no-pager", "diff", "--name-status", "-M", "-z", "--diff-filter=R", base, "--" },
+            { cwd = buf.root },
+            function(res)
+                if res.code ~= 0 then
+                    return fail(res)
+                end
+                local fields = vim.split(res.stdout, "\0", { trimempty = true })
+                for i = 1, #fields - 2, 3 do
+                    if fields[i + 2] == rel then
+                        return read(fields[i + 1], fail)
+                    end
+                end
+                ready(nil)
+            end
+        )
+    end)
 end
 
 function M.refresh(bufnr)
     bufnr = bufnr or vim.api.nvim_get_current_buf()
-    if not state.base or vim.api.nvim_buf_get_name(bufnr) == "" or vim.bo[bufnr].buftype ~= "" then
+    if not state.base or not vim.api.nvim_buf_is_loaded(bufnr) or vim.bo[bufnr].buftype ~= "" then
         return
     end
-    state.bufs[bufnr] = state.bufs[bufnr] or { timer = vim.uv.new_timer() }
-    -- Restarting the one timer of the buffer is the debounce.
-    state.bufs[bufnr].timer:start(
-        M.config.debounce_ms,
-        0,
-        vim.schedule_wrap(function()
-            run(bufnr)
-        end)
-    )
+    local buf = state.bufs[bufnr]
+    if not buf then
+        local name = vim.api.nvim_buf_get_name(bufnr)
+        local root = name ~= "" and vim.fs.root(name, ".git")
+        if not root or not state.targets[root] then
+            return
+        end
+        buf = { timer = vim.uv.new_timer(), name = name, root = root }
+        state.bufs[bufnr] = buf
+    end
+    local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+    if buf.tick == tick or (buf.request and buf.request.tick == tick) then
+        return
+    end
+    local initial = not buf.started
+    buf.started = true
+    cancel(buf)
+    local req = { bufnr = bufnr, tick = tick }
+    buf.request = req
+    -- Never debounce the first view. Schedule so Tip can override the base
+    -- before starting Git and multiple events for the same tick coalesce.
+    local start = vim.schedule_wrap(function()
+        run(req, buf)
+    end)
+    if initial then
+        start()
+    else
+        buf.timer:start(M.config.debounce_ms, 0, start)
+    end
 end
 
 local function detach(bufnr)
@@ -527,6 +594,7 @@ local function detach(bufnr)
     if not buf then
         return
     end
+    cancel(buf)
     buf.timer:close()
     if buf.base_file then
         vim.fn.delete(vim.fs.dirname(buf.base_file), "rf")
@@ -537,7 +605,7 @@ local function detach(bufnr)
     state.bufs[bufnr] = nil
 end
 
---- Number of completed difft runs for a buffer (tests wait on it).
+--- Number of completed renders for a buffer (tests wait on it).
 function M._generation(bufnr)
     local buf = state.bufs[bufnr or vim.api.nvim_get_current_buf()]
     return buf and buf.generation or 0
@@ -550,19 +618,29 @@ function M.set_buf_base(bufnr, base)
         return
     end
     detach(bufnr)
-    M.refresh(bufnr)
-    if state.bufs[bufnr] then
-        state.bufs[bufnr].base = base
+    state.overrides[bufnr] = base
+    if vim.fn.bufwinid(bufnr) ~= -1 then
+        M.refresh(bufnr)
     end
 end
 
-function M.active()
+-- Mode lifetime and per-buffer navigation are different: the current window
+-- may be a picker, a placeholder, or a file from an unrelated checkout.
+function M.enabled()
     return state.base ~= nil
+end
+
+function M.active(bufnr)
+    return state.bufs[bufnr and bufnr ~= 0 and bufnr or vim.api.nvim_get_current_buf()] ~= nil
+end
+
+function M.includes(root)
+    return state.base ~= nil and state.targets[root] == true
 end
 
 local function repaint_all()
     for bufnr, buf in pairs(state.bufs) do
-        if buf.result and vim.api.nvim_buf_is_valid(bufnr) then
+        if buf.result and vim.api.nvim_buf_is_loaded(bufnr) and buf.tick == vim.api.nvim_buf_get_changedtick(bufnr) then
             apply(bufnr, buf.result) -- repaint from the last difft run: instant
         else
             M.refresh(bufnr)
@@ -581,31 +659,33 @@ function M.toggle_deleted(value)
     return value
 end
 
---- Show/hide the base file as a pane before every line (side by side).
---- Wrapping is turned off for every window showing a diffed buffer while
---- the pane is on.
---- @param value boolean? explicit state, flips when nil
+-- 'wrap' belongs to a window/buffer pair. Do not change the window default
+-- inherited by an unrelated file subsequently opened in the same split.
+local function sync_wrap(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    local saved = state.wrap[win]
+    if saved and saved.buf ~= buf then
+        state.wrap[win], saved = nil, nil
+    end
+    if state.split and state.bufs[buf] then
+        if not saved then
+            state.wrap[win] = { buf = buf, wrap = vim.wo[win][0].wrap }
+            vim.wo[win][0].wrap = false
+        end
+    elseif saved then
+        vim.wo[win][0].wrap = saved.wrap
+        state.wrap[win] = nil
+    end
+end
+
+--- Show/hide the base file on the right side of each window.
 function M.toggle_split(value)
     if value == nil then
         value = not state.split
     end
     state.split = value
-    if value then
-        for bufnr in pairs(state.bufs) do
-            for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
-                if state.wrap[win] == nil then
-                    state.wrap[win] = vim.wo[win].wrap
-                    vim.wo[win].wrap = false
-                end
-            end
-        end
-    else
-        for w, wrap in pairs(state.wrap) do
-            if vim.api.nvim_win_is_valid(w) then
-                vim.wo[w].wrap = wrap
-            end
-        end
-        state.wrap = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        sync_wrap(win)
     end
     repaint_all()
     return value
@@ -620,14 +700,56 @@ local function reset()
     end
 end
 
-function M.enable(base)
+function M.enable(base, source, worktree)
     if vim.fn.executable(M.config.difft_cmd) ~= 1 then
-        return vim.notify("structdiff: difft not found in PATH", vim.log.levels.ERROR)
+        vim.notify("structdiff: difft not found in PATH", vim.log.levels.ERROR)
+        return false
     end
     reset()
-    state.roots = {}
+    state.overrides = {}
+    state.targets = {}
+    source = source or vim.fs.root(0, ".git")
+    if source then
+        state.targets[source] = true
+    end
+    if worktree then
+        state.targets[worktree] = true
+    end
     state.base = base
 
+    local function refresh_tab()
+        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+            M.refresh(vim.api.nvim_win_get_buf(win))
+            if state.split then
+                sync_wrap(win)
+            end
+        end
+    end
+    vim.api.nvim_create_autocmd("TabEnter", { group = group, callback = refresh_tab })
+    vim.api.nvim_create_autocmd("BufWinEnter", {
+        group = group,
+        callback = function(ev)
+            M.refresh(ev.buf)
+            if state.split then
+                for _, win in ipairs(vim.fn.win_findbuf(ev.buf)) do
+                    sync_wrap(win)
+                end
+            end
+        end,
+    })
+    vim.api.nvim_create_autocmd("BufWinLeave", {
+        group = group,
+        callback = function(ev)
+            for win, saved in pairs(state.wrap) do
+                if saved.buf == ev.buf then
+                    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == ev.buf then
+                        vim.wo[win][0].wrap = saved.wrap
+                    end
+                    state.wrap[win] = nil
+                end
+            end
+        end,
+    })
     vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
         group = group,
         callback = function()
@@ -636,28 +758,39 @@ function M.enable(base)
             end
         end,
     })
-    vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost", "TextChanged", "InsertLeave" }, {
+    -- Stop work on the first keystroke; compute again only after InsertLeave.
+    vim.api.nvim_create_autocmd({ "TextChangedI", "TextChangedP" }, {
         group = group,
         callback = function(ev)
-            M.refresh(ev.buf)
+            local buf = state.bufs[ev.buf]
+            if buf and buf.request and not current(buf.request) then
+                cancel(buf)
+            end
         end,
     })
-    vim.api.nvim_create_autocmd("BufDelete", {
+    vim.api.nvim_create_autocmd({ "BufFilePost", "BufWritePost", "TextChanged", "InsertLeave" }, {
+        group = group,
+        callback = function(ev)
+            if state.bufs[ev.buf] or vim.fn.bufwinid(ev.buf) ~= -1 then
+                M.refresh(ev.buf)
+            end
+        end,
+    })
+    vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete", "BufFilePre" }, {
         group = group,
         callback = function(ev)
             detach(ev.buf)
+            state.overrides[ev.buf] = nil
         end,
     })
-    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-        if vim.api.nvim_buf_is_loaded(bufnr) then
-            M.refresh(bufnr)
-        end
-    end
+    refresh_tab()
+    return true
 end
 
 function M.disable()
     reset()
     M.toggle_split(false) -- restores wrap; no buffers left to repaint
+    state.wrap = {}
     state.base = nil
 end
 
