@@ -27,6 +27,10 @@ M.config = {
 }
 
 local function repo_dir()
+    local missing = vim.b.incognito_missing
+    if missing then
+        return missing.root
+    end
     local name = vim.api.nvim_buf_get_name(0)
     if name == "" then
         return vim.uv.cwd()
@@ -462,36 +466,78 @@ local function lockfile_drift(root, sha)
     return vim.split(out, "\n", { trimempty = true })
 end
 
+local function file_in(dir, buf)
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name == "" then
+        return nil
+    end
+    -- Default Review worktrees are nested inside Source's .git directory.
+    local rel = vim.fs.relpath(dir, name)
+    if rel and not vim.startswith(rel, ".git/") and vim.fs.root(name, ".git") == dir then
+        return rel
+    end
+end
+
 -- Buffers of files under `dir`.
 local function buffers_in(dir)
     return vim.tbl_filter(function(bufnr)
-        return vim.fs.relpath(dir, vim.api.nvim_buf_get_name(bufnr)) ~= nil
+        return file_in(dir, bufnr) ~= nil
     end, vim.api.nvim_list_bufs())
 end
 
--- Every window showing a file under `from` switches to the same file under
--- `to`, if it exists there, at the same cursor position. A window that
--- cannot leave its modified buffer ('nohidden') stays, as do those showing
--- a buffer in `keep`.
+-- Keep the path even when N has no file. Never edit the Source copy as a fallback.
+local function missing_buffer(root, rel, cursor)
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.b[buf].incognito_missing = { root = root, rel = rel, cursor = cursor }
+    vim.bo[buf].bufhidden = "wipe"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+        "Incognito: " .. rel:gsub("\n", "\\n") .. " is not in this commit.",
+        "",
+        ":Incognito tip    Open the real Source file (if available)",
+        ":Incognito files  Browse changed files",
+    })
+    vim.bo[buf].modified = false
+    vim.bo[buf].modifiable = false
+    vim.bo[buf].readonly = true
+    return buf
+end
+
+local function show_buffer(win, target, cursor)
+    -- :hide preserves unsaved Source edits even with 'nohidden'.
+    local ok, err = pcall(vim.api.nvim_win_call, win, function()
+        vim.cmd("hide buffer " .. target)
+    end)
+    if not ok or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= target then
+        vim.notify("Incognito: window did not switch: " .. tostring(err or win), vim.log.levels.ERROR)
+        return false
+    end
+    if cursor then
+        vim.bo[target].buflisted = true
+        pcall(vim.api.nvim_win_set_cursor, win, cursor)
+    end
+    return true
+end
+
 local function move_windows(from, to, keep)
     for _, win in ipairs(vim.api.nvim_list_wins()) do
-        local bufnr = vim.api.nvim_win_get_buf(win)
-        local rel = vim.bo[bufnr].buftype == ""
-            and not (keep and keep[bufnr] ~= nil)
-            and vim.fs.relpath(from, vim.api.nvim_buf_get_name(bufnr))
-        local path = rel and vim.fs.joinpath(to, rel)
-        if path and sources[to] and not workspace.safe_file(to, path) then
-            vim.notify("Incognito: refusing to open Review symlink: " .. path, vim.log.levels.WARN)
-        elseif path and vim.uv.fs_stat(path) then
-            local cursor = vim.api.nvim_win_get_cursor(win)
-            local target = vim.fn.bufadd(path)
-            if
-                pcall(vim.api.nvim_win_call, win, function()
-                    vim.cmd("hide buffer " .. target)
-                end)
-            then
-                vim.bo[target].buflisted = true
-                pcall(vim.api.nvim_win_set_cursor, win, cursor)
+        local buf = vim.api.nvim_win_get_buf(win)
+        local missing = vim.b[buf].incognito_missing
+        local rel = missing and missing.root == from and missing.rel
+            or (from ~= to and vim.bo[buf].buftype == "" and file_in(from, buf))
+        if rel and not (keep and keep[buf] ~= nil) then
+            local path = vim.fs.joinpath(to, rel)
+            local cursor = missing and missing.cursor or vim.api.nvim_win_get_cursor(win)
+            local safe = not sources[to] or workspace.safe_file(to, path)
+            local stat = safe and vim.uv.fs_stat(path)
+            if stat and stat.type == "file" then
+                show_buffer(win, vim.fn.bufadd(path), cursor)
+            elseif sources[to] and from ~= to then
+                if not safe then
+                    vim.notify("Incognito: refusing to open Review symlink: " .. path, vim.log.levels.WARN)
+                end
+                show_buffer(win, missing_buffer(to, rel, cursor))
+            elseif not sources[to] then
+                show_buffer(win, vim.api.nvim_create_buf(true, false))
             end
         end
     end
@@ -536,33 +582,17 @@ local function apply_tip_base(bufnr)
 end
 
 local function discard_buffers(path)
-    -- Wipe the old buffer and undo history; never let old-N undo resurrect edits.
-    local windows = {}
+    -- Wiping a visible buffer can close splits or expose an unrelated Source file.
+    -- Park the windows first; only replace the placeholder if the new N has the file.
     for _, win in ipairs(vim.api.nvim_list_wins()) do
-        local b = vim.api.nvim_win_get_buf(win)
-        local rel = vim.fs.relpath(path, vim.api.nvim_buf_get_name(b))
+        local rel = file_in(path, vim.api.nvim_win_get_buf(win))
         if rel then
-            windows[win] = { rel = rel, cursor = vim.api.nvim_win_get_cursor(win) }
+            show_buffer(win, missing_buffer(path, rel, vim.api.nvim_win_get_cursor(win)))
         end
     end
+    -- Wipe the old buffer and undo history; never let old-N undo resurrect edits.
     for _, b in ipairs(buffers_in(path)) do
         vim.api.nvim_buf_delete(b, { force = true })
-    end
-    return windows
-end
-
-local function restore_windows(path, windows)
-    for win, old in pairs(windows or {}) do
-        if vim.api.nvim_win_is_valid(win) then
-            local file = vim.fs.joinpath(path, old.rel)
-            if vim.uv.fs_stat(file) and workspace.safe_file(path, file) then
-                local b = vim.fn.bufadd(file)
-                vim.fn.bufload(b)
-                vim.bo[b].buflisted = true
-                vim.api.nvim_win_set_buf(win, b)
-                pcall(vim.api.nvim_win_set_cursor, win, old.cursor)
-            end
-        end
     end
 end
 
@@ -615,15 +645,38 @@ local function confirm_commit_switch(worktree)
     return true
 end
 
-local function show_commit(index, range, selected)
-    local mode = assert(commit_mode)
+local function show_commit(index, range, selected, entering)
+    local mode = entering or assert(commit_mode)
     local commit = selected or mode.commits[index]
     if not commit or (commit.sha ~= mode.ws.data.N and not confirm_commit_switch(mode.worktree)) then
         return false
     end
-    local windows
+    -- A fixed window cannot be parked or moved out of Source. Refuse before checkout.
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.wo[win].winfixbuf then
+            local buf = vim.api.nvim_win_get_buf(win)
+            local missing = vim.b[buf].incognito_missing
+            if
+                (missing and missing.root == mode.worktree)
+                or file_in(mode.worktree, buf)
+                or (mode.tip[buf] == nil and vim.bo[buf].buftype == "" and file_in(mode.root, buf))
+            then
+                vim.notify("Incognito: cannot switch a Review window with 'winfixbuf' set", vim.log.levels.WARN)
+                return false
+            end
+        end
+    end
+    -- Resolve the base before changing the checkout: Ctrl-C must not leave
+    -- the new N on disk with the previous N's signs and parked windows.
+    local resolved, base = pcall(commit_base, mode.root, commit.sha)
+    if not resolved or not base then
+        vim.notify("Incognito: " .. tostring(base or "cannot resolve commit parent"), vim.log.levels.ERROR)
+        return false
+    end
+    local parked = false
     local ok, err, saved_ref = workspace.transition(mode.ws, commit.sha, range or mode.range, function()
-        windows = discard_buffers(mode.worktree)
+        discard_buffers(mode.worktree)
+        parked = true
     end, function()
         local choice = vim.fn.confirm(
             "Incognito: Review edits did not apply cleanly to the selected commit.",
@@ -642,18 +695,21 @@ local function show_commit(index, range, selected)
         end
     end)
     if not ok then
-        restore_windows(mode.worktree, windows)
+        if parked then
+            move_windows(mode.worktree, mode.worktree)
+        end
         if err then
             vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
         end
         return false
     end
+    commit_mode = mode
     mode.index, mode.selected, mode.current = index, commit.sha, commit
     mode.outside = index == nil
-    mode.base = commit_base(mode.root, commit.sha)
+    mode.base = base
     mode.generation = (mode.generation or 0) + 1
+    move_windows(mode.worktree, mode.worktree)
     local generation = mode.generation
-    restore_windows(mode.worktree, windows)
     move_base(mode.base, true, function()
         if commit_mode == mode and mode.generation == generation then
             for bufnr in pairs(mode.tip) do
@@ -702,30 +758,24 @@ local function enter_commit_mode(root, commits, index, range)
         vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
         return false
     end
-    -- Reopening preserves last N. Out-of-range N is explicit state, not a fake list entry.
+    -- A moving branch changes the range, not the inspected commit. An
+    -- explicit picker selection or a different pinned revision still wins.
     local selected
-    if not index and ws.data.R == range.R then
+    if not index then
+        local resume = range.follow or ws.data.R == range.R
+        local sha = resume and ws.data.N or range.R
         for i, c in ipairs(commits) do
-            if c.sha == ws.data.N then
+            if c.sha == sha then
                 index = i
+                break
             end
         end
         if not index then
-            selected = commit_info(root, ws.data.N)
-        end
-    end
-    if not index and not selected then
-        for i, c in ipairs(commits) do
-            if c.sha == range.R then
-                index = i
-            end
-        end
-        if not index then
-            selected = commit_info(root, range.R)
+            selected = commit_info(root, sha) -- N may be outside the new range.
         end
     end
     sources[ws.data.path] = root
-    commit_mode = {
+    local entering = {
         root = root,
         worktree = ws.data.path,
         ws = ws,
@@ -734,14 +784,8 @@ local function enter_commit_mode(root, commits, index, range)
         linked = {},
         tip = {},
     }
-    if not show_commit(index, range, selected) then
-        commit_mode = nil
+    if not show_commit(index, range, selected, entering) then
         return false
-    end
-    ws.data.target, ws.data.L = range.target, range.L
-    local persisted, persist_err = workspace.save(ws)
-    if not persisted then
-        vim.notify("Incognito: " .. persist_err, vim.log.levels.ERROR)
     end
     commit_mode.linked = link_ignored(root, ws.data.path)
     if #(M.config.commit_mode.link or {}) > 0 then
@@ -788,12 +832,6 @@ local function leave_commit_mode()
         end
     end
     move_windows(mode.worktree, mode.root, keep)
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-        local b = vim.api.nvim_win_get_buf(win)
-        if not vim.bo[b].modified and vim.fs.relpath(mode.worktree, vim.api.nvim_buf_get_name(b)) then
-            vim.api.nvim_win_set_buf(win, vim.api.nvim_create_buf(true, false))
-        end
-    end
 end
 
 -- Where line `lnum` of `from` is in `to`, and whether it changed on the way:
@@ -820,7 +858,8 @@ end
 -- Path of `rel` on the other side: from the commit to the working tree
 -- (`to_tip`) or back. Same path, else a rename git sees; nil if absent.
 local function counterpart(mode, rel, to_tip)
-    if vim.uv.fs_stat(vim.fs.joinpath(to_tip and mode.root or mode.worktree, rel)) then
+    local stat = vim.uv.fs_stat(vim.fs.joinpath(to_tip and mode.root or mode.worktree, rel))
+    if stat and stat.type == "file" then
         return rel
     end
     local sha = mode.selected
@@ -837,10 +876,7 @@ local function counterpart(mode, rel, to_tip)
     return nil
 end
 
-local function missing_message(mode, rel, to_tip)
-    if not to_tip then
-        return rel .. " is not in this commit yet"
-    end
+local function missing_message(mode, rel)
     local sha = mode.selected
     local gone = git({ "log", "-1", "--diff-filter=D", "--format=%h %s", sha .. "..HEAD", "--", rel }, mode.root)
     return rel .. (gone and gone ~= "" and " was deleted in " .. gone or " is not in your working tree")
@@ -855,16 +891,25 @@ function M.toggle_tip()
         return vim.notify("Incognito: commit mode is off, enter it from the MR commits picker", vim.log.levels.WARN)
     end
     local bufnr = vim.api.nvim_get_current_buf()
-    local name = vim.api.nvim_buf_get_name(bufnr)
-    local in_worktree = vim.fs.relpath(mode.worktree, name)
-    local rel = in_worktree or vim.fs.relpath(mode.root, name)
-    if not rel or vim.bo[bufnr].buftype ~= "" then
+    local missing = vim.b[bufnr].incognito_missing
+    local in_worktree = missing and missing.root == mode.worktree and missing.rel or file_in(mode.worktree, bufnr)
+    local rel = in_worktree or file_in(mode.root, bufnr)
+    if not rel or (not missing and vim.bo[bufnr].buftype ~= "") then
         return vim.notify("Incognito: current buffer is not a file of the review", vim.log.levels.WARN)
     end
     local to_tip = in_worktree ~= nil
     local other = counterpart(mode, rel, to_tip)
     if not other then
-        return vim.notify("Incognito: " .. missing_message(mode, rel, to_tip), vim.log.levels.WARN)
+        if not to_tip then
+            local win = vim.api.nvim_get_current_win()
+            local placeholder = missing_buffer(mode.worktree, rel, vim.api.nvim_win_get_cursor(win))
+            if show_buffer(win, placeholder) then
+                mode.tip[bufnr] = nil
+                set_buf_base(bufnr, mode.base)
+            end
+            return
+        end
+        return vim.notify("Incognito: " .. missing_message(mode, rel), vim.log.levels.WARN)
     end
 
     local file = vim.fs.joinpath(to_tip and mode.root or mode.worktree, other)
@@ -877,11 +922,16 @@ function M.toggle_tip()
     local target = vim.fn.bufadd(file)
     vim.fn.bufload(target)
     local view = vim.fn.winsaveview()
-    local lnum, changed = map_line(
-        vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
-        vim.api.nvim_buf_get_lines(target, 0, -1, false),
-        view.lnum
-    )
+    local lnum, changed
+    if missing then
+        lnum, view.col = missing.cursor[1], missing.cursor[2]
+    else
+        lnum, changed = map_line(
+            vim.api.nvim_buf_get_lines(bufnr, 0, -1, false),
+            vim.api.nvim_buf_get_lines(target, 0, -1, false),
+            view.lnum
+        )
+    end
     local ok, err = pcall(vim.api.nvim_win_set_buf, 0, target)
     if not ok then
         return vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
@@ -928,8 +978,14 @@ local function update_picker_range(root, range)
     if not commits then
         return nil
     end
-    -- Keep N and its edits until the user actually chooses another commit.
+    -- Persist the new range against the same N before publishing the list.
     if commit_mode then
+        local ws = commit_mode.ws
+        local ok, err = workspace.transition(ws, ws.data.N, range)
+        if not ok then
+            vim.notify("Incognito: " .. err, vim.log.levels.ERROR)
+            return nil
+        end
         local index
         for i, commit in ipairs(commits) do
             if commit.sha == commit_mode.selected then
@@ -1043,9 +1099,10 @@ function M.commits()
     local moved = moved_branch_range(root, range)
     if moved and range.follow then
         local updated = update_picker_range(root, moved)
-        if updated then
-            range, commits = moved, updated
+        if not updated then
+            return
         end
+        range, commits = moved, updated
         moved = nil
     end
     commits = commits or mr_commits(root, range)
@@ -1194,7 +1251,7 @@ local function use_base(root, rev)
     end
 end
 
-function M.change_head(rev, owner)
+local function change_head(rev, owner)
     local root = source_root()
     if not rev or rev == "" then
         return false
@@ -1236,19 +1293,23 @@ function M.change_head(rev, owner)
             end
             return true
         end
+        if follow and mode.range.follow then
+            return update_picker_range(root, range) ~= nil
+        end
         local commits = mr_commits(root, range)
         if not commits then
             return false
         end
-        local old, index = mode.commits, mode.index
-        mode.commits = commits
         local at
         for i, c in ipairs(commits) do
             if c.sha == R then
                 at = i
             end
         end
-        if not show_commit(at, range, not at and commit_info(root, R) or nil) then
+        local selected = not at and commit_info(root, R) or nil
+        local old, index = mode.commits, mode.index
+        mode.commits = commits
+        if not show_commit(at, range, selected) then
             mode.commits, mode.index = old, index
             return false
         end
@@ -1257,18 +1318,26 @@ function M.change_head(rev, owner)
         return true
     end
     -- Prepare the other owner first; on failure the old mode and lock survive.
-    commit_mode = nil
-    local ok = enter_commit_mode(root, mr_commits(root, range), nil, range)
-    local next_mode = commit_mode
-    if not ok then
-        commit_mode = mode
+    local commits = mr_commits(root, range)
+    if not commits or not enter_commit_mode(root, commits, nil, range) then
         return false
     end
     if mode then
-        move_windows(mode.worktree, next_mode.worktree)
+        move_windows(mode.worktree, commit_mode.worktree)
     end
-    commit_mode = next_mode
     return true
+end
+
+function M.change_head(rev, owner)
+    local ok, result = pcall(change_head, rev, owner)
+    if ok then
+        return result
+    end
+    if result ~= "interrupted" then
+        error(result, 0)
+    end
+    vim.notify("Incognito: head selection interrupted", vim.log.levels.WARN)
+    return false
 end
 
 function M.set_head()

@@ -29,6 +29,57 @@ local function data(root, name)
     return table.concat(vim.fn.readfile(root .. "/" .. name), "\n")
 end
 
+local function assert_missing_file()
+    h.assert_eq(vim.bo.buftype, "nofile")
+    assert(vim.bo.readonly and not vim.bo.modifiable)
+    assert(vim.api.nvim_get_current_line():find("future.lua", 1, true))
+end
+
+function M.test_missing_review_file_requires_explicit_tip_to_edit_source()
+    local dir = fixture()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/future.lua"))
+    local source = vim.api.nvim_get_current_buf()
+    vim.api.nvim_buf_set_lines(source, 0, -1, false, { "unsaved Source" })
+    local mode = enter_first(dir)
+    assert_missing_file()
+    h.assert_eq(mr.repo_root(), mode.worktree)
+    assert(not pcall(vim.cmd.write))
+    h.assert_eq(data(dir, "future.lua"), "future")
+    assert(not vim.uv.fs_stat(mode.worktree .. "/future.lua"))
+
+    mr.toggle_tip()
+    h.assert_eq(vim.api.nvim_get_current_buf(), source)
+    h.assert_eq(vim.api.nvim_get_current_line(), "unsaved Source")
+    mr.toggle_tip()
+    assert_missing_file()
+    h.assert_eq(mode.tip[source], nil)
+    mr.off()
+    h.assert_eq(vim.api.nvim_get_current_buf(), source)
+    assert(vim.bo.modified)
+end
+
+function M.test_missing_review_file_reappears_in_the_same_split()
+    local dir = fixture()
+    local first = vim.api.nvim_get_current_win()
+    vim.cmd("vsplit " .. vim.fn.fnameescape(dir .. "/future.lua"))
+    local second = vim.api.nvim_get_current_win()
+    local mode = enter_first(dir)
+    assert_missing_file()
+    for _, step in ipairs({ 1, -1, 1 }) do
+        mr.step_commit(step)
+        h.assert_eq(vim.api.nvim_get_current_win(), second)
+        h.assert_eq(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(first)), mode.worktree .. "/a.lua")
+        if step == 1 then
+            h.assert_eq(vim.api.nvim_buf_get_name(0), mode.worktree .. "/future.lua")
+            h.assert_eq(vim.api.nvim_get_current_line(), "future")
+        else
+            assert_missing_file()
+        end
+    end
+    mr.off()
+    vim.api.nvim_win_close(second, false)
+end
+
 function M.test_default_worktree_is_private_and_cannot_be_staged_in_source()
     local dir = fixture()
     local mode = enter_first(dir)
@@ -126,6 +177,35 @@ function M.test_commit_picker_carries_staged_unstaged_and_untracked_edits()
     mr.off()
 end
 
+function M.test_followed_branch_reopens_at_last_reviewed_position_after_refresh()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    local selected = mode.selected
+    h.commit(dir, { ["a.lua"] = "v3\n" })
+    local tip = git({ "rev-parse", "HEAD" }, dir)
+    mr.commits()
+    local picker = assert(Snacks.picker.get({ source = "mr_commits" })[1])
+    h.assert_eq(#picker.opts.items, 3)
+    picker:close()
+    mr.off()
+    local saved = wsmod.peek(dir, mode.range.owner)
+    h.assert_eq(saved.R, tip)
+    h.assert_eq(saved.N, selected)
+    assert(mr.change_head("feature"))
+    h.assert_eq(mr._commit_mode().index, 1)
+    h.assert_eq(git({ "rev-parse", "HEAD" }, mode.worktree), selected)
+    mr.off()
+
+    -- The branch can also advance while Review is closed.
+    h.commit(dir, { ["a.lua"] = "v4\n" })
+    assert(mr.change_head("feature"))
+    h.assert_eq(mr._commit_mode().selected, selected)
+    h.assert_eq(#mr._commit_mode().commits, 4)
+    mr.step_commit(1)
+    h.assert_eq(mr._commit_mode().index, 2)
+    mr.off()
+end
+
 function M.test_picker_follows_rewritten_branch_without_moving_review()
     local dir = fixture()
     local mode = enter_first(dir)
@@ -155,6 +235,15 @@ function M.test_picker_follows_rewritten_branch_without_moving_review()
     h.assert_eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "unsaved experiment" })
     assert(vim.bo[buf].modified)
     picker:close()
+    mr.off()
+    assert(mr.change_head("feature"))
+    local resumed = mr._commit_mode()
+    assert(resumed.outside and not resumed.index)
+    h.assert_eq(resumed.selected, selected)
+    h.assert_eq(resumed.range.L, base)
+    h.assert_eq(resumed.range.R, tip)
+    h.assert_eq(git({ "show", ":.gitignore" }, resumed.worktree), "staged experiment")
+    assert(vim.bo[buf].modified)
     mr.off()
 end
 
@@ -777,6 +866,73 @@ function M.test_ignored_collisions_with_large_dependency_and_source_lists()
     h.assert_eq(wsmod._ignored_collision(ignored, target), nil)
     target[#target + 1] = "node_modules/package10000"
     h.assert_eq(wsmod._ignored_collision(ignored, target), ignored[#ignored])
+end
+
+-- Neovim 0.13 raises from :wait() on Ctrl-C instead of returning an exit code.
+local function interrupt_git(command, fn, ...)
+    local system, interrupted = vim.system, false
+    vim.system = function(cmd, opts, cb)
+        if not interrupted and cmd[1] == "git" and cmd[4] == "core.hooksPath=/dev/null" and cmd[5] == command then
+            interrupted = true
+            return {
+                wait = function()
+                    error("interrupted", 0)
+                end,
+            }
+        end
+        return system(cmd, opts, cb)
+    end
+    local ok, result = pcall(fn, ...)
+    vim.system = system
+    assert(ok, result)
+    assert(interrupted, "did not reach git " .. command)
+    return result
+end
+
+function M.test_interrupted_open_releases_only_the_new_lock_and_can_retry()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    git({ "branch", "other", "HEAD" }, dir)
+    local buf = vim.api.nvim_get_current_buf()
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved Review" })
+    assert(not interrupt_git("worktree", mr.change_head, "other"))
+    assert(mr._commit_mode() == mode and wsmod.validate(mode.ws))
+    h.assert_eq(vim.api.nvim_get_current_buf(), buf)
+    assert(vim.bo[buf].modified)
+    local locks = vim.fn.globpath(vim.fs.dirname(mode.ws.manifest), "*.lock", false, true)
+    h.assert_eq(locks, { mode.ws.lock })
+    assert(mr.change_head("other"), "retry in the same editor must succeed")
+    h.assert_eq(mr._commit_mode().range.owner, "refs/heads/other")
+    mr.off()
+end
+
+function M.test_interrupted_preflight_keeps_review_and_allows_another_step()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    local buf = vim.api.nvim_get_current_buf()
+    interrupt_git("symbolic-ref", mr.step_commit, 1)
+    h.assert_eq(mode.index, 1)
+    h.assert_eq(mode.ws.data.phase, "ready")
+    h.assert_eq(vim.api.nvim_get_current_buf(), buf)
+    assert(wsmod.validate(mode.ws))
+    mr.step_commit(1)
+    h.assert_eq(mode.index, 2)
+    mr.off()
+end
+
+function M.test_interrupted_checkout_keeps_manifest_backup_and_window()
+    local dir = fixture()
+    local mode = enter_first(dir)
+    h.write(mode.worktree, "draft", "recover me\n")
+    interrupt_git("checkout", mr.step_commit, 1)
+    h.assert_eq(mode.index, 1)
+    h.assert_eq(vim.api.nvim_buf_get_name(0), mode.worktree .. "/a.lua")
+    local saved = wsmod.peek(dir, mode.range.owner)
+    h.assert_eq(saved.phase, "transition")
+    h.assert_eq(git({ "show", saved.stash .. "^3:draft" }, mode.worktree), "recover me")
+    mr.step_commit(1)
+    h.assert_eq(mode.index, 1, "do not reset an interrupted transition")
+    mr.off()
 end
 
 function M.test_failed_preflight_and_checkout_are_not_reported_as_success()

@@ -4,10 +4,20 @@ local uv = vim.uv
 local held = {}
 
 local function git(args, root, opts)
-    local r = vim.system(
+    local proc = vim.system(
         vim.list_extend({ "git", "--no-pager", "-c", "core.hooksPath=/dev/null" }, args),
         vim.tbl_extend("force", { cwd = root, text = not vim.tbl_contains(args, "-z") }, opts or {})
-    ):wait()
+    )
+    local ok, r = pcall(proc.wait, proc)
+    if not ok then
+        -- On 0.13 Ctrl-C starts asynchronous termination. Let Git finish its
+        -- cleanup before releasing locks or inspecting the checkout.
+        if r == "interrupted" and proc.close then
+            pcall(proc.wait, proc, 3000)
+        end
+        -- Never treat an interrupted probe as a negative answer (e.g. detached HEAD).
+        error(r, 0)
+    end
     if r.code ~= 0 then
         local reason = vim.trim((r.stderr or "") .. "\n" .. (r.stdout or ""))
         return nil, reason ~= "" and reason or ("git %s exited with %d"):format(args[1], r.code)
@@ -340,14 +350,14 @@ end
 
 local function preview_apply(root, sha, stash)
     local path = vim.fn.tempname()
-    local _, err = git({ "worktree", "add", "--quiet", "--detach", path, sha }, root)
-    if err then
-        return nil, "could not create Review preview: " .. err
+    local added, result, err = pcall(git, { "worktree", "add", "--quiet", "--detach", path, sha }, root)
+    if not added or err then
+        return nil, "could not create Review preview at " .. path .. ": " .. tostring(err or result)
     end
     local ok, apply_err = pcall(apply_stash, path, stash, true)
-    local _, remove_err = git({ "worktree", "remove", "--force", path }, root)
-    if remove_err then
-        return nil, "could not remove Review preview at " .. path .. ": " .. remove_err
+    local removed, out, remove_err = pcall(git, { "worktree", "remove", "--force", path }, root)
+    if not removed or remove_err then
+        return nil, "could not remove Review preview at " .. path .. ": " .. tostring(remove_err or out)
     end
     if not ok then
         return nil, "could not check Review edits: " .. tostring(apply_err)
@@ -363,16 +373,20 @@ local function stash_trees(root, stash, untracked)
     return git(args, root)
 end
 
-function M.transition(ws, sha, range, before_reset, on_conflict)
+local function transition(ws, sha, range, before_reset, on_conflict)
     local ok, err = M.validate(ws)
     if not ok then
         return nil, err
     end
     local d = ws.data
     if sha == d.N then
-        if range and range.R ~= d.R then
-            d.R, d.L, d.target = range.R, range.L, range.target
-            return M.save(ws)
+        if range and (range.R ~= d.R or range.L ~= d.L or range.target ~= d.target) then
+            local updated = vim.tbl_extend("force", d, { R = range.R, L = range.L, target = range.target })
+            ok, err = write(ws.manifest, updated)
+            if not ok then
+                return nil, err
+            end
+            ws.data = updated
         end
         return true
     end
@@ -517,12 +531,28 @@ function M.transition(ws, sha, range, before_reset, on_conflict)
         return nil, err
     end
     if stash and action ~= "stash" and not warning then
-        local _, drop_err = git({ "update-ref", "-d", stash, vim.fs.basename(stash) }, d.path)
-        if drop_err then
-            warning = "Could not remove backup at " .. stash .. ": " .. drop_err
+        -- The switch is already committed. Cleanup failure is only a warning.
+        local dropped, out, drop_err = pcall(git, { "update-ref", "-d", stash, vim.fs.basename(stash) }, d.path)
+        if not dropped or drop_err then
+            warning = "Could not remove backup at " .. stash .. ": " .. tostring(drop_err or out)
         end
     end
     return true, warning, action == "stash" and stash or nil
+end
+
+function M.transition(ws, ...)
+    local called, ok, err, saved = pcall(transition, ws, ...)
+    if not called then
+        err, ok = tostring(ok), nil
+    end
+    if not ok and ws.data.phase == "transition" then
+        -- No rollback: the index and files may already have changed.
+        err = (err or "Switch interrupted") .. "; inspect " .. ws.manifest
+        if ws.data.stash then
+            err = err .. "; Review edits saved at " .. ws.data.stash
+        end
+    end
+    return ok, err, saved
 end
 
 local guarded = {}
@@ -574,7 +604,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     end,
 })
 
-function M.open(source, owner, range, config)
+local function open_workspace(ws, source, owner, range, config)
     source = uv.fs_realpath(source)
     local common = source and git({ "rev-parse", "--path-format=absolute", "--git-common-dir" }, source)
     common = common and uv.fs_realpath(common)
@@ -623,7 +653,7 @@ function M.open(source, owner, range, config)
         return nil, "Review must be outside Source and Git metadata, except <git-common-dir>/incognito"
     end
     vim.fn.mkdir(meta, "p")
-    local ws = { source = source, manifest = manifest, lock = vim.fs.joinpath(meta, id .. ".lock") }
+    ws.source, ws.manifest, ws.lock = source, manifest, vim.fs.joinpath(meta, id .. ".lock")
     local cached = held[ws.manifest]
     if cached then
         if cached.data.path ~= path then
@@ -640,34 +670,41 @@ function M.open(source, owner, range, config)
     if not ws.lock_owner then
         return nil, err
     end
-    local function fail(message)
-        release(ws)
-        return nil, message
-    end
     local exists = uv.fs_lstat(ws.manifest)
     ws.data = exists and read(ws.manifest) or nil
     if exists and (exists.type ~= "file" or not ws.data) then
-        return fail("invalid Review manifest; inspect manually")
+        return nil, "invalid Review manifest; inspect manually"
     end
     if ws.data then
         local d = ws.data
         if d.version ~= 1 or d.common ~= common or d.owner ~= owner then
-            return fail("Review manifest does not match the repository or branch")
+            return nil, "Review manifest does not match the repository or branch"
         end
         if d.path ~= path then
-            return fail("Check worktree_dir: saved Review path differs")
+            return nil, "Check worktree_dir: saved Review path differs"
         end
-        ok, err = M.validate(ws)
-        if not ok then
-            return fail(err)
+        if d.phase == "creating" and not d.gitdir then
+            -- Retry only if Git left neither a checkout nor a registration.
+            local _, _, missing = uv.fs_lstat(path)
+            local registered = git({ "worktree", "list", "--porcelain", "-z" }, source)
+            if missing ~= "ENOENT" or not registered or registered:find("worktree " .. path .. "\0", 1, true) then
+                return nil, "incomplete worktree; inspect manually"
+            end
+            ws.data = nil
+        else
+            ok, err = M.validate(ws)
+            if not ok then
+                return nil, err
+            end
         end
-    else
+    end
+    if not ws.data then
         if uv.fs_lstat(path) then
-            return fail("unowned Review directory exists: " .. path)
+            return nil, "unowned Review directory exists: " .. path
         end
         vim.fn.mkdir(parent, "p")
         if uv.fs_realpath(parent) ~= parent then
-            return fail("noncanonical Review parent")
+            return nil, "noncanonical Review parent"
         end
         ws.data = {
             version = 1,
@@ -682,17 +719,20 @@ function M.open(source, owner, range, config)
         }
         ok, err = M.save(ws)
         if not ok then
-            return fail(err)
+            return nil, err
         end
         local _, add_err = git({ "worktree", "add", "--quiet", "--detach", path, range.R }, source)
         if add_err then
-            return fail("Review creation interrupted; inspect manifest: " .. add_err)
+            return nil, add_err
         end
-        ws.data.gitdir = git({ "rev-parse", "--absolute-git-dir" }, path)
+        ws.data.gitdir, err = git({ "rev-parse", "--absolute-git-dir" }, path)
+        if not ws.data.gitdir then
+            return nil, err
+        end
         ws.data.phase = "ready"
         ok, err = M.save(ws)
         if not ok then
-            return fail(err)
+            return nil, err
         end
     end
     guarded[path] = true
@@ -703,6 +743,24 @@ function M.open(source, owner, range, config)
     end
     held[ws.manifest] = ws
     return ws
+end
+
+function M.open(source, owner, range, config)
+    local ws = {}
+    local called, result, err = pcall(open_workspace, ws, source, owner, range, config)
+    if called and result then
+        return result
+    end
+    err = called and err or tostring(result)
+    -- Only a newly acquired lock belongs to this attempt. Never unlock a
+    -- cached workspace: its buffers may still be writable after :Incognito off.
+    if ws.lock_owner then
+        if ws.data and ws.data.phase == "creating" then
+            err = "Review creation interrupted (" .. err .. "); retry or inspect " .. ws.manifest
+        end
+        release(ws)
+    end
+    return nil, err
 end
 
 function M.peek(source, owner)
