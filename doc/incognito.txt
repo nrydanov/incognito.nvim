@@ -56,6 +56,7 @@ Requirements: Neovim >= 0.11, gitsigns.nvim, snacks.nvim (pickers), `difft`
               are followed; a file deleted later is reported.
   reviewed    Toggle the reviewed mark of the current file. In commit mode,
               marks are stored separately for each commit and target.
+              Ctrl-R also toggles a deletion: ✓ while absent, ~ if the file reappears.
   since       Diff the current file against the commit it was reviewed at.
   deleted     Toggle deleted lines (structural mode).
   split       Toggle the side-by-side base pane (structural mode).

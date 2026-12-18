@@ -216,16 +216,24 @@ local function mark_of(marks, file)
 end
 
 --- Blob ids of the working-tree files (not HEAD: an uncommitted edit after
---- the review still counts as a change). Missing files are left out.
+--- the review still counts as a change). JSON false records a reviewed deletion;
+--- nil means unknown (legacy mark or read failure). Don't follow dangling links.
 local function blob_ids(root, files)
-    local present = {}
+    local present, ids = {}, {}
     for _, file in ipairs(files) do
-        local stat = vim.uv.fs_stat(vim.fs.joinpath(root, file))
-        if stat and stat.type == "file" then
-            present[#present + 1] = file
+        local path = vim.fs.joinpath(root, file)
+        local stat, _, code = vim.uv.fs_lstat(path)
+        if code == "ENOENT" then
+            ids[file] = false
+        else
+            if stat and stat.type == "link" then
+                stat = vim.uv.fs_stat(path)
+            end
+            if stat and stat.type == "file" then
+                present[#present + 1] = file
+            end
         end
     end
-    local ids = {}
     local out = #present > 0 and git({ "hash-object", "--stdin-paths" }, root, table.concat(present, "\n") .. "\n")
     for i, id in ipairs(out and vim.split(out, "\n") or {}) do
         ids[present[i]] = id
@@ -237,7 +245,7 @@ function M.status_symbol(mark, blob)
     if not mark then
         return " "
     end
-    if not mark.blob or not blob then
+    if mark.blob == nil or blob == nil then
         return "?"
     end
     return mark.blob == blob and "✓" or "~"
@@ -292,8 +300,7 @@ local function commit_reviewed(root, sha, marks)
         "--raw",
         "--no-abbrev",
         "-M",
-        "--first-parent",
-        "-m",
+        "--diff-merges=first-parent",
         "-r",
         "-z",
         sha,
@@ -1390,6 +1397,10 @@ local function set_reviewed(root, target, reviewed)
     local sha = review_sha(root)
     local marks = marks_for(state, target, sha)
     for file, on in pairs(reviewed) do
+        if on and ids[file] == nil then
+            vim.notify("Incognito: cannot read " .. file .. "; marks unchanged", vim.log.levels.WARN)
+            return false
+        end
         marks[file] = on and { blob = ids[file], head = head } or nil
     end
     if sha then
@@ -1401,6 +1412,7 @@ local function set_reviewed(root, target, reviewed)
         state[target] = not vim.tbl_isempty(marks) and marks or nil
     end
     save_state(root, state)
+    return true
 end
 
 function M.toggle_reviewed(target)
@@ -1415,8 +1427,9 @@ function M.toggle_reviewed(target)
     -- is refreshed to the present content, since re-reading the file is what
     -- one just did.
     local on = reviewed_status(root, target, { file })[file] ~= "✓"
-    set_reviewed(root, target, { [file] = on })
-    vim.notify("Incognito: " .. (on and "reviewed " or "unmarked ") .. vim.fs.basename(file))
+    if set_reviewed(root, target, { [file] = on }) then
+        vim.notify("Incognito: " .. (on and "reviewed " or "unmarked ") .. vim.fs.basename(file))
+    end
 end
 
 function M.since_review(target)
