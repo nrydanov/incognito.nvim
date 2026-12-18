@@ -514,6 +514,101 @@ function M.test_target_changes_preserve_experiment_even_outside_range()
     mr.off()
 end
 
+local function capture_scope_pickers(fn)
+    local previous, captured = Snacks, {}
+    Snacks = {
+        picker = {
+            pick = function(opts)
+                captured[opts.source] = opts
+            end,
+            preview = {
+                cmd = function(cmd)
+                    captured.command = cmd
+                end,
+            },
+        },
+    }
+    local ok, err = xpcall(function()
+        fn(captured)
+    end, debug.traceback)
+    Snacks = previous
+    mr.off()
+    assert(ok, err)
+end
+
+function M.test_scope_filters_review_edits_separately_from_clean_range()
+    local dir = fixture()
+    local review = require("incognito")
+    review.scope({ name = "Subset", files = { "new.lua", "future.lua" } })
+    local mode = enter_first(dir)
+    h.write(mode.worktree, "new.lua", "experiment\n")
+    capture_scope_pickers(function(pickers)
+        review.files()
+        assert(pickers.mr_files.title:find("Subset 1/2", 1, true))
+        h.assert_eq(pickers.mr_files.items[1].file, "new.lua")
+        review.range()
+        pickers.incognito_range.preview({})
+        local diff = git(vim.list_slice(pickers.command, 2), dir)
+        assert(diff:find("future.lua", 1, true) and not diff:find("a.lua", 1, true))
+        review.scope(nil)
+        review.files()
+        h.assert_eq(#pickers.mr_files.items, 2)
+    end)
+end
+
+function M.test_scope_distinguishes_a_deleted_file_from_its_new_children()
+    local dir = fixture()
+    git({ "rm", "a.lua" }, dir)
+    h.commit(dir, { ["a.lua/[x]"] = "selected\n", ["a.lua/x"] = "unrelated\n" })
+    vim.cmd("edit! " .. vim.fn.fnameescape(dir .. "/future.lua"))
+    capture_scope_pickers(function(pickers)
+        local function paths()
+            local args = vim.list_slice(pickers.command, 2)
+            table.insert(args, vim.fn.index(args, "--") + 1, "--name-only")
+            return git(args, dir)
+        end
+        mr.scope({ files = { "a.lua" } })
+        mr.range()
+        pickers.incognito_range.preview({})
+        h.assert_eq(paths(), "a.lua")
+        mr.files()
+        pickers.mr_files.preview({ item = pickers.mr_files.items[1] })
+        h.assert_eq(paths(), "a.lua")
+
+        mr.scope({ files = { "a.lua", "a.lua/[x]" } })
+        mr.range()
+        pickers.incognito_range.preview({})
+        h.assert_eq(paths(), "a.lua\na.lua/[x]")
+    end)
+end
+
+function M.test_scope_matches_literal_rename_destination_and_never_expands_empty_scope()
+    local dir = fixture()
+    local name = "new [a].lua"
+    git({ "mv", "a.lua", name }, dir)
+    h.commit(dir, { [name] = "v0\n", ["new a.lua"] = "other\n", ["a.lua/other"] = "unrelated\n" })
+    capture_scope_pickers(function(pickers)
+        mr.scope({ files = {} })
+        mr.files()
+        mr.range()
+        assert(vim.tbl_isempty(pickers))
+        mr.scope({ files = { name } })
+        mr.files()
+        h.assert_eq(#pickers.mr_files.items, 1)
+        h.assert_eq(pickers.mr_files.items[1].file, name)
+        mr.range()
+        pickers.incognito_range.preview({})
+        local diff = git(vim.list_slice(pickers.command, 2), dir)
+        assert(
+            diff:find("rename from a.lua", 1, true) and diff:find(name, 1, true) and not diff:find("new a.lua", 1, true)
+        )
+        assert(not diff:find("a.lua/other", 1, true))
+        mr.off()
+        mr.files()
+        h.assert_eq(#pickers.mr_files.items, 4)
+    end)
+end
+
 function M.test_new_files_and_clean_range_preview_do_not_stage()
     local dir = fixture()
     local mode = enter_first(dir)

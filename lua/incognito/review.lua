@@ -7,6 +7,7 @@ local workspace = require("incognito.workspace")
 local signs = require("incognito.signs")
 local ranges = {}
 local sources = {}
+local scopes = {}
 
 M.config = {
     remote = "origin",
@@ -1340,6 +1341,100 @@ function M.set_head()
     })
 end
 
+local function tracked_items(base, root, head)
+    local out, err = git({ "diff", "--name-status", "-z", base, head }, root)
+    if not out then
+        return vim.notify("Incognito: " .. (err or "diff failed"), vim.log.levels.ERROR)
+    end
+    -- Status, then the path; renames and copies give the old path first.
+    local fields = vim.split(out, "\0", { trimempty = true })
+    local items, seen, by_path = {}, {}, {}
+    local i = 1
+    while i < #fields do
+        local kind = fields[i]:sub(1, 1)
+        local paths = (kind == "R" or kind == "C") and 2 or 1
+        local file = fields[i + paths]
+        local old_file = kind == "R" and fields[i + 1] or nil
+        i = i + 1 + paths
+        items[#items + 1] = { cwd = root, file = file, old_file = old_file, text = file, status = " " .. kind }
+        seen[file] = items[#items]
+        by_path[file] = seen[file]
+        if old_file then
+            by_path[old_file] = seen[file]
+        end
+    end
+    -- A file on one side can be a directory on the other. Even literal
+    -- Git pathspecs match its descendants, including under a rename source.
+    for path in pairs(by_path) do
+        for slash in path:gmatch("()/") do
+            local parent = by_path[path:sub(1, slash - 1)]
+            if parent then
+                parent.descendants = parent.descendants or {}
+                table.insert(parent.descendants, path)
+            end
+        end
+    end
+    return items, seen
+end
+
+-- Shared by Source and its Review, never written to the review marks file.
+function M.scope(scope)
+    local root = source_root()
+    if scope == nil then
+        scopes[root] = nil
+        return
+    end
+    assert(type(scope) == "table" and vim.islist(scope.files), "scope.files must be a list of paths")
+    assert(scope.name == nil or type(scope.name) == "string", "scope.name must be a string")
+    local paths = {}
+    for _, file in ipairs(scope.files) do
+        assert(type(file) == "string" and file ~= "", "expected a non-empty file path")
+        paths[file] = true
+    end
+    scopes[root] = { name = scope.name or "Scope", paths = paths }
+end
+
+-- Filter after Git detects renames, by the same destination path as reviewed marks.
+local function scoped_items(scope, items)
+    if not scope then
+        return items, ""
+    end
+    local selected = vim.tbl_filter(function(item)
+        return scope.paths[item.file]
+    end, items)
+    if #selected == 0 then
+        vim.notify("Incognito: no changes in " .. scope.name)
+        return nil
+    end
+    return selected, (" · %s %d/%d"):format(scope.name, #selected, #items)
+end
+
+local function diff_command(args, selected)
+    local cmd = vim.list_extend({ "git", "--no-pager", "diff" }, args)
+    if selected then
+        cmd[#cmd + 1] = "--"
+        local included = {}
+        local function include(path)
+            included[path] = true
+            cmd[#cmd + 1] = ":(literal)" .. path
+        end
+        for _, item in ipairs(selected) do
+            if item.old_file then
+                include(item.old_file)
+            end
+            include(item.file)
+        end
+        for _, item in ipairs(selected) do
+            for _, path in ipairs(item.descendants or {}) do
+                if not included[path] then
+                    cmd[#cmd + 1] = ":(exclude,literal)" .. path
+                end
+            end
+        end
+    end
+    return cmd
+end
+
 function M.range()
     if not have_snacks() then
         return
@@ -1349,14 +1444,26 @@ function M.range()
     if not range then
         return
     end
+    local scope = scopes[root]
+    local selected, suffix = nil, ""
+    if scope then
+        local items = tracked_items(range.L, root, range.R)
+        if not items then
+            return
+        end
+        selected, suffix = scoped_items(scope, items)
+        if not selected then
+            return
+        end
+    end
     Snacks.picker.pick({
         source = "incognito_range",
-        title = "Clean range L → R (no experiments)",
+        title = "Clean range L → R (no experiments)" .. suffix,
         format = "text",
         items = { { text = ("target %s; L %s → R %s"):format(range.target, range.L, range.R), cwd = root } },
         preview = function(ctx)
             Snacks.picker.preview.cmd(
-                { "git", "--no-pager", "diff", "--no-ext-diff", range.L, range.R },
+                diff_command({ "--no-ext-diff", range.L, range.R }, selected),
                 ctx,
                 { ft = "diff" }
             )
@@ -1388,6 +1495,7 @@ function M.set_base()
 end
 
 function M.off()
+    scopes[source_root()] = nil
     active_review = nil
     if commit_mode then
         leave_commit_mode()
@@ -1452,22 +1560,10 @@ function M.since_review(target)
     vim.notify("Incognito: showing changes since your review")
 end
 
-local function changed_items(base, root)
-    local out, err = git({ "diff", "--name-status", "-z", base }, root)
-    if not out then
-        return vim.notify("Incognito: " .. (err or "diff failed"), vim.log.levels.ERROR)
-    end
-    -- Status, then the path; renames and copies give the old path first.
-    local fields = vim.split(out, "\0", { trimempty = true })
-    local items, seen = {}, {}
-    local i = 1
-    while i < #fields do
-        local kind = fields[i]:sub(1, 1)
-        local paths = (kind == "R" or kind == "C") and 2 or 1
-        local file = fields[i + paths]
-        i = i + 1 + paths
-        items[#items + 1] = { cwd = root, file = file, text = file, status = " " .. kind }
-        seen[file] = items[#items]
+local function changed_items(base, root, scope)
+    local items, seen = tracked_items(base, root)
+    if not items then
+        return
     end
     local untracked, untracked_err = git({ "ls-files", "--others", "--exclude-standard", "-z" }, root)
     if not untracked then
@@ -1509,9 +1605,13 @@ local function changed_items(base, root)
     items = vim.tbl_filter(function(item)
         return not item.unchanged
     end, items)
-    return items, vim.tbl_map(function(item)
+    local selected, suffix = scoped_items(scope, items)
+    if not selected then
+        return
+    end
+    return selected, vim.tbl_map(function(item)
         return item.file
-    end, items)
+    end, selected), suffix
 end
 
 -- difft as git's external diff engine: one process for the whole MR, and git
@@ -1522,11 +1622,11 @@ local function difft_env(extra)
 end
 
 --- Per-file difft status ("changed" | "unchanged" | "created" | "deleted")
---- for everything between `base` and the working tree, delivered async.
+--- for the selected changes between `base` and the working tree, delivered async.
 --- @param cb fun(status: table<string, string>)
-function M.structural_status(base, root, cb)
+function M.structural_status(base, root, cb, selected)
     vim.system(
-        { "git", "--no-pager", "diff", base },
+        diff_command({ base }, selected),
         { cwd = root, text = true, env = difft_env({ DFT_DISPLAY = "json" }) },
         vim.schedule_wrap(function(res)
             local status = {}
@@ -1562,7 +1662,8 @@ function M.files(target)
         return
     end
 
-    local items, files = changed_items(base, root)
+    local scope = scopes[sources[root] or root]
+    local items, files, suffix = changed_items(base, root, scope)
     if not items then
         return
     end
@@ -1609,7 +1710,9 @@ function M.files(target)
         title = (
             commit_mode and ("Commit + edits vs parent " .. base)
             or ("Source + edits vs L " .. base .. " (target " .. target .. ")")
-        ) .. (structural and " (structural)" or ""),
+        )
+            .. (structural and " (structural)" or "")
+            .. suffix,
         items = items,
         format = function(item, picker)
             local symbol = status[item.file] or " "
@@ -1648,11 +1751,7 @@ function M.files(target)
                 end
                 from = empty_blob
             end
-            Snacks.picker.preview.cmd(
-                { "git", "--no-pager", "--literal-pathspecs", "diff", ext, from, "--", ctx.item.file },
-                ctx,
-                opts
-            )
+            Snacks.picker.preview.cmd(diff_command({ ext, from }, { ctx.item }), ctx, opts)
         end,
         actions = {
             jump = guarded_jump,
@@ -1713,7 +1812,7 @@ function M.files(target)
             if not picker.closed then
                 picker.list:update({ force = true })
             end
-        end)
+        end, scope and items)
     end
 end
 
