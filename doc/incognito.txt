@@ -87,13 +87,18 @@ non-ignored files without staging; root commits use an empty tree. Structural
 signs use current buffer text, including unsaved edits; Git previews use disk.
 Range is a separate clean L -> R view, not an accumulation of experiments.
 Outside commit mode the old view is Source+edits, not a clean R snapshot.
+If a file is missing in Review, its window shows a read-only placeholder
+instead of falling back to Source. It reopens the file when you step to a
+commit that has it. Use `tip` to open the real Source file explicitly.
 Tip opens the real possibly-dirty Source file: edits there change Source.
 Reviewed means content was read, not accepted/committed/snapshotted. Since uses
 its recorded Git commit, not a backup of arbitrary local edits.
 
 Metadata: <git-common-dir>/incognito-reviews/*.json records ownership, paths,
 target/L/R/N and transition phase, separately from existing reviewed marks.
-Reopening the same R resumes its previous N and disk/index without reset.
+Reopening a followed branch resumes its previous N and disk/index even if
+R has moved. After a rebase, N may be outside the new range; select another
+commit explicitly to move on. Reopening the same pinned R also resumes N.
 
 ==============================================================================
 3. CONFIGURATION                                             *incognito-config*
@@ -219,6 +224,9 @@ Line signs reuse GitSignsAdd, GitSignsChange and GitSignsDelete.
   External HEAD movement, unmerged index, external Git operations, nested Git,
   submodules/mounts, sparse/skip-worktree/assume-unchanged state or ignored-target
   collisions require manual handling. Plugin workspace Git hooks are disabled.
+  Ctrl-C during opening releases the new lock. Retry if Git left neither a
+  checkout nor a worktree registration. If a switch was already changing
+  files, inspect the reported manifest and backup ref before recovering.
   Partial Git/FS failures have no rollback guarantee: inspect the manifest and
   files manually; the next entry will not reset an interrupted transition.
 - No shell sandbox: manual Source opens, hardlinks, external writers and user
