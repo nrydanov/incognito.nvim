@@ -1522,6 +1522,8 @@ function M.structural_status(base, root, cb)
     )
 end
 
+local last_file = {}
+
 function M.files(target)
     if not have_snacks() then
         return
@@ -1566,8 +1568,23 @@ function M.files(target)
         require("snacks.picker.actions").jump(p, nil, action or {})
     end
 
+    local key = table.concat({ root, target, review_sha(root) or "" }, "\0")
     local picker = Snacks.picker.pick({
         source = "mr_files",
+        on_show = function(picker)
+            for row, file in ipairs(files) do
+                if file == last_file[key] then
+                    picker.list:view(row)
+                    break
+                end
+            end
+        end,
+        on_close = function(picker)
+            local item = picker:current()
+            if item then
+                last_file[key] = item.file
+            end
+        end,
         cwd = root,
         confirm = guarded_jump,
         title = (
