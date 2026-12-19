@@ -79,6 +79,24 @@ Lua functions with the same actions: `require("incognito").on()`,
 `nav("next"|"prev")`, `toggle_deleted()`, `toggle_split()`,
 `change_base()`, `change_head([rev, owner])`, `range()`.
 
+FILE SCOPES                                                  *incognito-scope*
+
+Limit the next `files` and `range` pickers to a set of changed files: >lua
+    local review = require("incognito")
+    review.scope({ name = "Parser", files = { "src/parse.lua", "tests/parse_spec.lua" } })
+    review.files()
+    -- Later, show all files again:
+    review.scope(nil)
+<
+`files` is a list of exact paths relative to the repository root, not globs.
+Use the destination path of a rename. The optional name and visible/total
+counts appear in the picker title. No matches (including an empty list)
+means no picker, not the full diff.
+
+The scope stays in memory for this Source and its Review across commit
+switches. `off` also clears it. Scopes do not change the commit list, buffer
+highlights, navigation or reviewed marks.
+
 MENTAL MODEL AND DIFF
 
 Source is the ordinary checkout controlling the review. target is the left
