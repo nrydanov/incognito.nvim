@@ -42,7 +42,9 @@ Requirements: Neovim >= 0.11, gitsigns.nvim, snacks.nvim (pickers), `difft`
   base        Pick the target branch. Text that matches no branch is
               taken as a revision, e.g. HEAD~1 or a hash.
   files       Picker of changed files with reviewed marks (✓ reviewed,
-              ~ changed since marked).
+              ~ changed since marked). Reopening the picker in the same
+              Neovim session selects the last highlighted file if it is
+              still listed. Each target and commit has its own selection.
   commits     Picker of MR commits (✓ when all changed files are reviewed).
               Selecting one enters commit mode,
               which checks that commit out in a separate worktree and

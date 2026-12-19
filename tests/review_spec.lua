@@ -93,6 +93,35 @@ function M.test_commit_reviewed_empty_commit_is_unmarked()
     h.assert_eq(review._commit_reviewed(dir, sha, {}), false)
 end
 
+function M.test_files_picker_restores_the_highlighted_path()
+    local dir = open_repo()
+    h.write(dir, "b.lua", "b\n")
+    h.write(dir, "d.lua", "d\n")
+
+    local function open_picker()
+        review.files("HEAD")
+        local picker = assert(Snacks.picker.get({ source = "mr_files" })[1])
+        assert(vim.wait(2000, function()
+            return picker.shown and not picker:is_active()
+        end))
+        return picker
+    end
+
+    local picker = open_picker()
+    picker.list:view(2)
+    picker:close()
+
+    h.write(dir, "c.lua", "c\n")
+    picker = open_picker()
+    h.assert_eq(picker:current().file, "d.lua", "the file moved to the third row")
+    picker:close()
+
+    vim.fn.delete(vim.fs.joinpath(dir, "d.lua"))
+    picker = open_picker()
+    h.assert_eq(picker:current().file, "b.lua", "missing file falls back to the first row")
+    picker:close()
+end
+
 function M.test_commits_picker_shows_derived_review_marks()
     local dir = open_repo()
     local base = review.git({ "rev-parse", "HEAD" }, dir)
