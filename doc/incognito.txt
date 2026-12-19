@@ -67,7 +67,9 @@ Requirements: Neovim >= 0.11, gitsigns.nvim, snacks.nvim (pickers), `difft`
               marks are stored separately for each commit and target.
   since       Diff the current file against the commit it was reviewed at.
   deleted     Toggle deleted lines (structural mode).
-  split       Toggle the side-by-side base pane (structural mode).
+  split       Toggle the side-by-side base pane (structural mode). Each
+              window uses its own width. If difft omits alignment, the pane
+              aligns by text without adding semantic navigation stops.
 
 `on`, `structural`, `files`, `reviewed` and `since` take an optional target.
 
