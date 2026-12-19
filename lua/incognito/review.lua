@@ -1010,6 +1010,7 @@ local function preview_commit(ctx)
             "--no-notes",
             "--no-ext-diff",
             "--diff-merges=first-parent",
+            "-M",
             "--format=%s%n%+b%x00%h · %an · %as%x00",
             ("--stat=%d"):format(width),
             ctx.item.sha,
@@ -1342,7 +1343,7 @@ function M.set_head()
 end
 
 local function tracked_items(base, root, head)
-    local out, err = git({ "diff", "--name-status", "-z", base, head }, root)
+    local out, err = git({ "diff", "-M", "--name-status", "-z", base, head }, root)
     if not out then
         return vim.notify("Incognito: " .. (err or "diff failed"), vim.log.levels.ERROR)
     end
@@ -1354,13 +1355,19 @@ local function tracked_items(base, root, head)
         local kind = fields[i]:sub(1, 1)
         local paths = (kind == "R" or kind == "C") and 2 or 1
         local file = fields[i + paths]
-        local old_file = kind == "R" and fields[i + 1] or nil
+        local rename = kind == "R" and fields[i + 1] or nil
         i = i + 1 + paths
-        items[#items + 1] = { cwd = root, file = file, old_file = old_file, text = file, status = " " .. kind }
+        items[#items + 1] = {
+            cwd = root,
+            file = file,
+            rename = rename,
+            text = rename and (rename .. " -> " .. file) or file,
+            status = " " .. kind,
+        }
         seen[file] = items[#items]
         by_path[file] = seen[file]
-        if old_file then
-            by_path[old_file] = seen[file]
+        if rename then
+            by_path[rename] = seen[file]
         end
     end
     -- A file on one side can be a directory on the other. Even literal
@@ -1419,8 +1426,8 @@ local function diff_command(args, selected)
             cmd[#cmd + 1] = ":(literal)" .. path
         end
         for _, item in ipairs(selected) do
-            if item.old_file then
-                include(item.old_file)
+            if item.rename then
+                include(item.rename)
             end
             include(item.file)
         end
@@ -1463,7 +1470,7 @@ function M.range()
         items = { { text = ("target %s; L %s → R %s"):format(range.target, range.L, range.R), cwd = root } },
         preview = function(ctx)
             Snacks.picker.preview.cmd(
-                diff_command({ "--no-ext-diff", range.L, range.R }, selected),
+                diff_command({ "-M", "--no-ext-diff", range.L, range.R }, selected),
                 ctx,
                 { ft = "diff" }
             )
@@ -1626,7 +1633,7 @@ end
 --- @param cb fun(status: table<string, string>)
 function M.structural_status(base, root, cb, selected)
     vim.system(
-        diff_command({ base }, selected),
+        diff_command({ "-M", "--ext-diff", base }, selected),
         { cwd = root, text = true, env = difft_env({ DFT_DISPLAY = "json" }) },
         vim.schedule_wrap(function(res)
             local status = {}
@@ -1719,7 +1726,7 @@ function M.files(target)
             local hl = symbol == "✓" and "SnacksPickerGitStatusAdded" or "SnacksPickerGitStatusModified"
             local ret = { { symbol, hl }, { " " } }
             local rest = Snacks.picker.format.git_status(item, picker)
-            if semantic[item.file] == "unchanged" then
+            if not item.rename and semantic[item.file] == "unchanged" then
                 -- Same row (icon included), just dimmed and with "=" for status.
                 rest[1] = { " =", "StructDiffFormat" }
                 for i = 2, #rest do
@@ -1751,7 +1758,10 @@ function M.files(target)
                 end
                 from = empty_blob
             end
-            Snacks.picker.preview.cmd(diff_command({ ext, from }, { ctx.item }), ctx, opts)
+            -- Git filters paths before detecting renames. A destination alone
+            -- would turn a rename into a whole-file addition in both previews.
+            local args = ctx.item.rename and { "-M", ext, from } or { ext, from }
+            Snacks.picker.preview.cmd(diff_command(args, { ctx.item }), ctx, opts)
         end,
         actions = {
             jump = guarded_jump,
