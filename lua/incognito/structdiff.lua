@@ -545,6 +545,38 @@ local function launch(req, cmd, opts, done)
     end
 end
 
+-- In Text mode difft returns all tokens in a changed line, including
+-- unchanged ones. Diff the token streams to recover the changed byte ranges.
+local function refine_text_changes(lhs, rhs)
+    local function stream(side)
+        local words, spans = {}, {}
+        for _, span in ipairs(side.changes or {}) do
+            if type(span.content) ~= "string" then
+                return
+            end
+            if span.start < span["end"] then
+                words[#words + 1], spans[#spans + 1] = span.content, span
+            end
+        end
+        return #words > 0 and table.concat(words, "\n") .. "\n" or "", spans
+    end
+    local a, left = stream(lhs)
+    local b, right = stream(rhs)
+    if not a or not b then
+        return
+    end
+    local diff = (vim.text and vim.text.diff) or vim.diff
+    lhs.changes, rhs.changes = {}, {}
+    for _, hunk in ipairs(diff(a, b, { result_type = "indices" })) do
+        for i = hunk[1], hunk[1] + hunk[2] - 1 do
+            lhs.changes[#lhs.changes + 1] = left[i]
+        end
+        for i = hunk[3], hunk[3] + hunk[4] - 1 do
+            rhs.changes[#rhs.changes + 1] = right[i]
+        end
+    end
+end
+
 local function compare(req, buf)
     local function paint(result)
         buf.request, buf.result, buf.tick = nil, result, req.tick
@@ -568,6 +600,15 @@ local function compare(req, buf)
             if res.code ~= 0 or not ok or type(decoded) ~= "table" then
                 buf.request = nil
                 return vim.notify("structdiff: difft failed: " .. vim.trim(res.stderr or ""), vim.log.levels.WARN)
+            end
+            if decoded.language == "Text" then
+                for _, chunk in ipairs(decoded.chunks or {}) do
+                    for _, pair in ipairs(chunk) do
+                        if pair.lhs and pair.rhs then
+                            refine_text_changes(pair.lhs, pair.rhs)
+                        end
+                    end
+                end
             end
             paint(decoded)
         end
