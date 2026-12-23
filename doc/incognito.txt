@@ -30,7 +30,7 @@ Reviewed marks and the chosen target are stored in a JSON file in the git
 common directory.
 
 Requirements: Neovim >= 0.11, gitsigns.nvim, snacks.nvim (pickers), `difft`
-0.70 or 0.71 (structural mode). Run |:checkhealth| `incognito`.
+0.70, 0.71 or 0.72 (structural mode). Run |:checkhealth| `incognito`.
 
 ==============================================================================
 2. COMMANDS                                                  *incognito-commands*
@@ -226,6 +226,8 @@ Line signs reuse GitSignsAdd, GitSignsChange and GitSignsDelete.
 ==============================================================================
 5. LIMITATIONS                                               *incognito-limitations*
 
+- Files without a difftastic parser (e.g. Typst) are compared as text.
+  Inline marks for paired lines show text token changes, not syntax changes.
 - difftastic JSON output is unstable and needs `DFT_UNSTABLE=yes`.
 - Review is persistent, not scratch. Off/exit never remove/reset its disk.
   There is no autosave. :wqa writes; :qa protects modified buffers; :qa! and

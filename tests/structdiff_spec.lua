@@ -77,6 +77,16 @@ function M.test_unicode_inline_columns_are_bytes()
     h.assert_eq(text:sub(last[2] + 1, last[3]), '"я"', "byte range lands on the added literal")
 end
 
+function M.test_text_fallback_marks_only_changed_word()
+    local dir = h.repo({ ["a.typ"] = "это старый текст\n" })
+    h.write(dir, "a.typ", "это новый текст\n")
+    local bufnr = h.open(dir, "a.typ")
+
+    local signs, inline = h.marks(bufnr)
+    h.assert_eq(signs[1], "Change")
+    h.assert_eq(inline, { { 1, #"это ", #"это новый" } })
+end
+
 function M.test_new_file_marks_every_line_as_added()
     local dir = h.repo({ ["keep.txt"] = "x\n" })
     h.write(dir, "fresh.lua", "local a = 1\nlocal b = 2\n")

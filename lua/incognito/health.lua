@@ -1,6 +1,6 @@
 local M = {}
 
-local KNOWN_DIFFT = { ["0.70"] = true, ["0.71"] = true }
+local KNOWN_DIFFT = { ["0.70"] = true, ["0.71"] = true, ["0.72"] = true }
 
 local function check_difft_json(cmd)
     local dir = vim.fn.tempname()
@@ -61,7 +61,7 @@ function M.check()
     elseif KNOWN_DIFFT[version:match("^%d+%.%d+")] then
         vim.health.ok("difft " .. version)
     else
-        vim.health.warn("difft " .. version .. " is untested (known good: 0.70, 0.71); the JSON format is unstable")
+        vim.health.warn("difft " .. version .. " is untested (known good: 0.70, 0.71, 0.72); the JSON format is unstable")
     end
     check_difft_json(cmd)
 end
